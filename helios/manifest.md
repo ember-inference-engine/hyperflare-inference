@@ -1,0 +1,414 @@
+# Prepared execution manifest
+
+Execution ABI `6` describes graph execution and transport over one existing CUDA
+context. A resource owner retains the context, graphs, and allocations through
+confirmed shutdown drain. `NativeResources` reconstructs these resources from a
+runtime core written by Ignition before native serving starts; the model recipe
+defines each executable's numerical behavior.
+
+`proto/runtime_core.proto` (`Execution`, `ExecutionGraph`, `Buffer`,
+`TuningGraph`, `PersistentWorker`, and `AsyncTransfer`) defines the wire schema;
+`ignition/preparation/execution.py` builds the matching preparation descriptor.
+Execution ABI numbers are descriptive metadata and do not gate loading or rank
+agreement; Helios validates declared graph operations, buffer geometry, and
+storage dependencies so engine upgrades load previously supported layouts.
+
+## Startup tuning bindings
+
+A tuned binding names a persistent device buffer and the captured tuning graph
+that produces it. Consumers read that storage directly. A producer can write
+multiple outputs, and several consumers can share an output, but each output has
+exactly one producer and cannot also receive request uploads or overlap mutable
+request or cache state. Tuning graphs are self-contained and have no request
+geometry, frame bindings, or completion records.
+
+The executor runs each referenced producer once after all ranks and transports
+are ready, before dependent execution, with all ranks agreeing on producer order
+and binding schema. Each producer has a separate contiguous `int32[1]` status
+buffer initialized by the executor to `-1`; the graph writes `0` after
+publishing its outputs, and any nonzero terminal status fails startup. CUDA
+failures and deadlines retain the standard coordinated drain rules.
+
+Tuning graphs implement measurement and selection while native execution treats
+their outputs as opaque values that remain fixed during serving. Core graph
+selection retains referenced producers and their executable resources and prunes
+unused producers. Tuning storage remains owned through execution drain.
+
+## Persistent worker graphs
+
+`Execution.persistent_workers` (`PersistentWorker`, field 8 in
+`proto/runtime_core.proto`) optionally declares a dedicated graph running
+concurrently with serving graphs on a spatially partitioned CUDA Green Context.
+Helios accepts at most one entry on single-rank cores; cores declaring multiple
+entries, multi-rank cores, and multi-host cluster cores declaring a persistent
+worker fail validation before execution.
+
+Each entry specifies a positive `worker_sm_count`, a dedicated `graph` name
+disjoint from all serving and startup tuning graphs, a 4-byte-aligned in-bounds
+32-bit `stop_flag` `Reference` in a fixed `Memory::MappedHost` allocation, and
+optional `metrics` / `metrics_count` (when `metrics_count > 0`, an
+8-byte-aligned in-bounds range of `metrics_count * 8` bytes in fixed
+`Memory::MappedHost`; when `metrics_count == 0`, `metrics` must be absent).
+Helios reads `metrics` atomically from host memory without GPU synchronization
+and drains active telemetry readers before unmapping allocations on teardown.
+
+`NativeResources` retains the device's primary CUDA context whenever a core
+declares a persistent worker or GPU prefix-cache compression is enabled. It
+partitions SMs via `cuDevSmResourceSplit`—or `cuDevSmResourceSplitByCount` on
+CUDA 13.0 drivers that do not export `cuDevSmResourceSplit`, placing compute in
+`result[0]` and splitting three-way remainders through a temporary green
+context—into disjoint green contexts: 2-way `(worker, compute)` for
+persistent-worker cores without GPU compression, 2-way `(codec, compute)` for
+non-worker cores with GPU compression, or 3-way `(worker, codec, compute)` when
+both are enabled. `cuDevSmResourceSplit` rounds the worker group up to the
+device's co-scheduled SM alignment and assigns remaining co-scheduled SMs to an
+explicit structured compute group. The compute partition preserves
+driver-reported co-scheduled SM alignment and satisfies the maximum
+`min_compute_sms` and `max_cluster_size` declared across non-worker graphs in
+the rank bundle (`0` denotes unspecified); both bounds and per-node cluster
+dimensions are also enforced against the physical device's SM count when no
+green context partition is active.
+
+Helios applies recorded CUDA context limits and cache configuration to the
+primary context and every active green context, loads all modules, and
+instantiates and uploads every graph executable under its partition's green
+context and non-blocking stream—clamping cooperative launch grids with
+`CLAMP_LARGEST_AXIS` or `UNSPECIFIED` policy to that partition's SM count,
+rejecting `COOPERATIVE_GRID_POLICY_FIXED` cooperative kernels exceeding
+resident CTA capacity, and validating kernel cluster dimensions against the
+partition's SM count and co-scheduled alignment—before any persistent worker
+starts. Serving and copy streams open on the compute green context via
+`cuCtxFromGreenCtx`, GPU KV-codec streams open on the codec green context, and
+the worker graph launches once on a dedicated non-blocking stream inside the
+worker green context after startup tuning finishes
+(`GraphExecutor::finish_startup` or `NativeResources::start_persistent_worker`).
+Launch is idempotent and zeroes `stop_flag` with release semantics before
+`cuGraphLaunch`.
+
+During shutdown, `GraphExecutor::close` drains compute and copy streams first,
+writes `1u32` (release) to `stop_flag`, and polls `cuStreamQuery` on the worker
+stream against a bounded timeout with CUDA context save/restore before releasing
+pinned host buffers (`cuMemFreeHost`) and execution streams. Timeout or a CUDA
+driver error returns `ExecutionError::Drain` and sets
+`WorkerState::FailedDrain`. Teardown stops any running worker, synchronizes the
+primary context, destroys worker and compute streams only after context
+synchronization succeeds, destroys executables, modules, and mappings, and
+destroys all green contexts before releasing virtual-address reservations and
+the primary context. On failed drain, driver and GPU resources remain retained
+until process exit.
+
+Ignition exports `stop_flag` as an allocation-relative `Reference` in fixed
+`Memory::MappedHost` and retains both `stop_flag` and any non-numeric
+descriptor-referenced `Memory::MappedHost` allocations during reachability
+pruning. In-process Python execution (`GraphExecutor`,
+`serve_tensor_parallel_rank`, and `Server`) rejects persistent-worker manifests;
+persistent workers run only through exported cores served by `flare run`.
+
+## Asynchronous extent transfers
+
+`Execution.async_transfers` (`AsyncTransfer`, field 9 in
+`proto/runtime_core.proto`) pairs with runtime-sized `Capacity::DEVICE_POOL`
+allocations and authenticated `RankBody.external_extents` tables (field 18 of
+`RankBody`) to connect captured graphs to a stateless, domain-agnostic host
+transfer worker. The worker copies aligned read-only extents from core storage
+(`O_DIRECT` + `io_uring` on Linux, `pread` elsewhere) through an optional
+runtime-sized pinned `HOST_POOL` and dedicated non-blocking CUDA Copy Engine
+streams into and out of `DEVICE_POOL`.
+
+Each channel declares a rank-unique nonempty `name`, a fixed-VA
+`Capacity::DEVICE_POOL` `device_pool`, a power-of-two `alignment >= 4096`, an
+optional `max_host_pool_bytes` ceiling (`0` disables `HOST_POOL`), and a
+64-byte-aligned `control` `Reference` (`control_bytes`) in fixed
+`Memory::MappedHost`. The control region holds a 256-byte `ControlHeader` (four
+cache lines: startup geometry, producer doorbells `cmd_tail`/`active_epoch`,
+consumer progress `cmd_head`/`worker_state`/`last_error`, and lock-free
+telemetry counters), a power-of-two ring of 64-byte `TransferCommand` slots
+(`ring_capacity` in `[16, 4096]`), and `completion_slots` 64-bit host completion
+words. Optional `device_completions` names an 8-byte-aligned `Memory::Device`
+range of `completion_slots` 64-bit words written in stream order after Copy
+Engine DMA by `cuStreamWriteValue64_v2` (when
+`CU_DEVICE_ATTRIBUTE_CAN_USE_64_BIT_STREAM_MEM_OPS = 122` is supported), using
+`cuStreamWaitEvent` whenever different Copy Engine streams reuse a slot. Both
+host completion mirrors (via atomic `fetch_max`) and `device_completions` (by
+skipping writes smaller than the highest value already queued for that slot)
+enforce per-slot lifetime monotonic non-regression so preempted transfers and
+deferred mirrors cannot regress reused slots and bit-63 fault sentinels stay
+sticky.
+
+Supported command opcodes are:
+
+- `DISK_TO_HOST` (`1`), `HOST_TO_DEV` (`2`), and `DISK_TO_DEV` (`3`, accepting a
+  caller host offset or sentinel `u64::MAX` for internal pinned bounce staging
+  when `host_pool_bytes == 0`),
+- `CANCEL_EPOCH` (`4`),
+- `DEV_TO_HOST` (`5`, copying from `DEVICE_POOL` to `HOST_POOL` on a dedicated
+  D2H Copy Engine stream).
+
+Priorities `DEMAND` (`0`), `PREFETCH` (`1`), and `WARM` (`2`) feed a
+preemptible host queue with bounded background I/O, DMA depth, and aggregate
+background bounce-slot residency across in-flight I/O, queued stage-2 DMA, and
+in-flight DMA (reserving bounce capacity for `DEMAND` fused reads, while
+non-bounce reads bypass bounce-blocked entries in the same priority queue).
+`CANCEL_EPOCH` and `ControlHeader.active_epoch` drop queued non-demand commands
+from older epochs while preserving `DEMAND`. Caller `signal_value` cookies
+occupy the low 63 bits (`(signal_value & (1 << 63)) == 0`); bit 63
+(`COMPLETION_ERROR_BIT`) is reserved for fault sentinels
+(`COMPLETION_ERROR_BIT | error_code`) emitted on `IoFailure`, `CudaFailure`,
+or `RingOverrun`. GPU consumers polling completion words must check bit 63
+(`COMPLETION_ERROR_BIT`) to reject faulted completion words on-device rather
+than treating them as satisfied sequence numbers. Any runtime `IoFailure`,
+`CudaFailure`, or `RingOverrun` latches a fatal channel error, broadcasts the
+fault sentinel across all completion slots, fail-stops the channel out of
+`Running` into bounded hardware drain (unblocking GPU waiters and preventing
+reuse of faulted completion slots), and causes the serving runtime and
+per-rank graph executors (including multi-host peer ranks and startup tuning
+graphs) to fail active requests before publishing step completions. Malformed
+commands fail validation and increment `rejected_cmds` without stopping the
+channel.
+
+Startup waits for every channel worker to bind its CUDA context, initialize its
+I/O backend, create its Copy Engine streams and event pool, and publish
+`ControlHeader.worker_state = Running` before running `Execution.tuning_graphs`,
+so startup tuning kernels observe populated `device_pool_bytes` and
+`host_pool_bytes` on a live channel. Cores combining `async_transfers` with
+graphs containing Copy Engine `Memory::Peer` copy nodes are rejected at load
+time because in-graph demand waits cannot serialize behind `CopyEngineGate`
+without deadlocking the Copy Engine. Teardown drains serving streams, cancels
+queued background work, drains in-flight storage I/O (bounded by a kernel
+timespec on `io_uring`) and all Copy Engine streams within a bounded timeout,
+invalidates mapped-host telemetry before unmapping, and transitions unconfirmed
+drains to `FailedDrain` while retaining pinned host memory, storage handles, and
+CUDA handles until process exit.
+
+Helios implements no model-specific routing, eviction, prefetch policy, or cache
+directory layout inside `AsyncTransfer`; captured graphs own all slot mapping
+and policy state. In-process Python execution rejects `async_transfers`
+manifests; channels run only through exported cores served by `flare run`.
+
+## Serving graph transport
+
+`Execution.completion_token_capacity` (uint32) resolves `0` or omission to `8`;
+a positive value sets token capacity `T` uniformly across all ranks. Completion
+records carry `16` metadata fields plus `T` token fields; generation logprobs
+use `T` positions and optional survival outputs use `T - 1` positions.
+`proposal_confidence` is contiguous `float32` storage of shape
+`[2, request_capacity, draft_capacity]` indexed by completion frame, submission
+row (`request_capacity = Execution.max_active.next_power_of_two()`), and draft
+depth `1..=T - 1`, covering every graph's `confidence_width`; cores with `T = 1`
+omit these zero-depth outputs. Graph verification widths cannot exceed `T`.
+Continuation-state geometry is independent of `T`.
+
+Supported buffer dtypes are `bool`, `uint8`, `float8_e4m3fn`, `int32`, `int64`,
+`float32`, `float16`, and `bfloat16`. Shapes are nonempty with positive
+extents, `nbytes` equals contiguous element count times dtype size, device
+addresses and host offsets are dtype-aligned, names are nonempty and unique,
+graph handles are nonzero and unique, and registered device spans do not
+overlap. Captured weights and scratch need not appear in this I/O manifest but
+must remain in the resource owner.
+
+Graph kinds are `init`, `restore`, `snapshot`, `prefill`, `terminal_prefill`,
+`scored_prefill`, `decode`, `speculative`, `mixed`, `resume`, and `vision`:
+
+- `decode`, `speculative`, `resume`, and state-maintenance graphs enumerate
+  available batch capacities directly from the manifest in `1..=request_slots`
+  (at most 512; per-slot device buffers scale with `request_slots` under execution ABI version 6); `decode` processes one token per lane.
+- `speculative` executes complete proposal, optional confidence/allocation,
+  verification, and commit, declaring explicit extents `B` (`batch_capacity`),
+  `D` (`draft_tokens`), `W` (`token_capacity` / `verify_tokens` in `1..=T`), and
+  `P` (`packed_token_capacity` in `B..=B * W`). Omitted or zero
+  `packed_token_capacity` resolves to `B * W` during core decoding;
+  `ExecutionManifest::validate` requires the resolved value. Width-one
+  speculative graphs set `D = 0` and preserve draft context. No standalone
+  proposal, verification, or packed-speculative kind exists.
+- `mixed` uses `batch_capacity` in `2..=request_slots`, `W` in `1..=T`,
+  `prefill_capacity` as a positive multiple of `64`, and binds `int32[1]`
+  `prefill_row`; every other kind sets `prefill_capacity` to `0`.
+- `prefill` and `terminal_prefill` may optionally declare packed multi-request
+  execution (`2 <= B <= request_slots`, `1 <= W <= P`, `draft_tokens == 0`,
+  64-aligned `max(64, B) <= P <= B * W`, `P <= prefill_chunk_size`);
+  single-request `prefill`, `terminal_prefill`, and `scored_prefill` use
+  `batch_capacity = 1`, `packed_token_capacity = 0`, and token capacities `1`,
+  `16`, or a positive multiple of `64`. For data-parallel / expert-parallel
+  collective coordination (`ExecutionManifest::collective_class`), a `prefill`
+  graph with a `terminal_prefill` sibling matching `(batch_capacity,
+  token_capacity, packed_token_capacity)` is classified as encoder-only
+  (`EncoderOnly`); an unpaired `prefill` graph without that sibling is
+  classified alongside `terminal_prefill` as full-main-only (`FullMainOnly`).
+- `vision` uses `batch_capacity = 1` and positive patch capacities listed in
+  increasing order in `vision.patch_capacities`, each a multiple of
+  `patches_per_feature`.
+
+`request_slots` equals `max_active.next_power_of_two()`; runtime admission may
+use a smaller `SchedulerLimits.max_active` while transport buffers retain their
+captured strides and completion-frame extent. Continuation storage partitions
+row `0` (null), execution rows sized by selected concurrency and verification
+width, and prefix-cache snapshots independently of transport slot indices. Every
+graph uses `sampling_mode = "general"` (positive normal FP32 temperature);
+unsupported mode strings fail manifest parsing before CUDA initialization.
+
+Two inputs are reserved and required in every serving graph's bindings, while
+`completion_records` is an output that cannot appear in input bindings:
+
+| Buffer | Dtype | Shape | Writer |
+|---|---|---|---|
+| `frame_index` | int32 | `[1]` | Native executor |
+| `submission_sequence` | int64 | `[1]` | Native executor |
+| `completion_records` | int64 | `[2,capacity,16+T]` | Captured graph finalizer |
+
+Each buffer has one fixed host offset shared across all graphs that bind it,
+with non-overlapping host spans. Commands may upload any aligned subrange of
+non-reserved bindings; omitted bytes preserve resident device values. The native
+executor always writes `frame_index` and a positive, monotonic
+`submission_sequence`.
+
+Optional logprob reporting binds `logprob_requested: int32[C]`,
+`logprob_token_ids: int32[C,128]`, and `logprob_token_id_counts: int32[C]` on
+sampling graphs alongside output `completion_logprobs: int32[2,C,T,258]` (or
+last extent `42` without explicit-ID inputs), and binds
+`prompt_target_tokens: int32[N]` with output `prompt_logprobs: int32[2,N,43]` on
+`scored_prefill` graphs. See [the logprob contract](../docs/logprobs-design.md)
+for pitched readback, staging geometry, and wire costs.
+
+Optional output `readiness_timestamps` (`int64[2,3*N]`, `1 <= N <= 64`) records
+three GPU timestamps per embedding table in each frame: before the external
+readiness wait, after readiness, and after the prepared all-rank reduction.
+Graphs consuming embedding tables write all triples for their frame; other
+graphs leave them untouched, and the executor retains readback through the
+transfer fence. Across ranks, the duration estimator takes the minimum
+readiness-through-reduction span and minimum reduction-only span separately per
+table and subtracts them to estimate delivery delay exposed after the last rank
+arrives while retaining the reduction's own cost—using local durations without
+cross-device clock alignment. Differences in rank reduction completion instants
+remain measurement error; reported CUDA intervals and service charges retain all
+elapsed time. Cores without this output estimate costs from raw replay
+intervals.
+
+Each completion lane begins with eight signed 64-bit fields: (0) positive
+request generation (`<= INT64_MAX`), (1) submission sequence, (2) consumed-token
+count, (3) generated-token count, (4) sampled token ID or `-1`, (5) status (`0`
+inactive, `1` running, `2` finished, `3` error), (6) error code (`0` on
+success), and (7) reserved (`0`). Indices `8` through `15 + T` carry:
+
+| Index | Meaning |
+|---|---|
+| 8 | Emitted token count, `0` through verification width |
+| 9 | Offered draft count, `0` through width minus one |
+| 10 | Accepted drafts within the emitted prefix |
+| 11 | Bitmask of offered drafts supplied by copying (bit 0 = first draft; low 63 bits) |
+| 12 | Reserved field; every prepared model contract requires `-1` |
+| 13 | Committed draft-cache length, `max(consumed_tokens - lag_tokens, 0)` for declared cursor; `-1` without a draft cache |
+| 14 | Reserved, `0` |
+| 15 | Verification width, `1` through `T` |
+| 16 through 15+T | Emitted token IDs in order, unused entries `-1` |
+
+The scalar token (field 4) equals the last vector token or `-1` when empty.
+Accepted drafts equal `emitted_count - 1` or `emitted_count` (when EOS or output
+budget clips inside the accepted draft prefix) and never exceed offered drafts.
+Ordinary sampling emits at most one token with width `1`; maintenance and
+non-sampling prefill emit zero tokens. The executor validates vector bounds,
+padding, epochs, and transport-reserved fields before delivery, and the model
+contract validates field 12 before advancing request state. Speculative
+completions require a token vector with field 15 equal to the graph's
+`token_capacity` and consumed-token delta equal to `emitted_count`.
+
+Optional `completion_speculative_survival` (`float32[2,capacity,T-1]`, output
+only) records the cumulative product of `min(1, p(token)/q(token))` through each
+draft-prefix depth using the stochastic verification distributions. Observed
+values must be finite, in `[0, 1]`, and nonincreasing; unobserved suffixes,
+inactive/error slots, and prefill rows in mixed graphs hold `-1`. Termination
+inside an accepted prefix censors later positions. Transport reads this output
+for speculative and mixed graphs with `W > 1` on the completion stream; every
+rank validates values, rank zero feeds scheduling without additional
+collectives, and absent buffers fall back to binary feedback. These values
+influence future scheduling only, never sampling or acceptance.
+
+Lane index equals physical request slot; captured finalizers scatter packed rows
+and mark unused lanes inactive. Active lanes carry the submitted sequence and
+request generation; finished requests suppress further mutation. Maintenance and
+vision require an active completion for every submitted live lane.
+
+The executor allocates two pinned input frames and two pinned completion frames
+over a model stream and a copy stream synchronized by production and completion
+events. A frame stays occupied until its transfer finishes and its completion is
+consumed. `decode`, complete `speculative`, and non-terminal `prefill` (when no
+active age-priced stream, checkpoint capture barrier, prompt-logprobs barrier,
+or prompt/prefill-limit boundary exists) can occupy both frames.
+`terminal_prefill` and sampling `prefill` tail chunks block following steps
+until completion (`blocks_following = true`) but may chain behind an in-flight
+non-feedback `prefill` frame on single-rank `GraphExecutor` and same-process
+`ThreadedExecutor` when no age-priced stream, grammar, prompt-logprobs,
+already-armed checkpoint capture, completion-input, probe, or stale-cost barrier
+is active (multi-process `TensorParallelExecutor` conservatively drains the
+window before replay). `scored_prefill`, `mixed`, `resume`, `vision`, and state
+operations drain the window before replay. Among stop constraints, only device
+grammar enforcement requires an empty window; host string and token-sequence
+stops do not force single-frame serialization. Scheduler dependencies also serialize host-fed
+pending tokens, committed cursors, history inputs, unknown or stale costs,
+probes, and phase transitions.
+
+`ExecutionGraph.estimated_duration_ns` uses `0` for indeterminate duration
+(Ignition leaves it `0`; Helios learns and refreshes costs as specified in
+[duration estimates](../docs/scheduling-runtime-design.md#duration-estimates)).
+Preallocated CUDA timing events wrap each captured graph:
+`FrameCompletion.timing.gpu_ns` records local GPU execution excluding uploads
+and completion transfer, `timing.wall_ns` spans host dispatch through all-rank
+completion observation, and `timing.queued` flags submissions dispatched with
+another frame outstanding (queued host intervals must not be summed as GPU busy
+time). Heliopause's `ExecutionCompletion` exposes `gpu_ns`, `wall_ns`, and
+`queued`. Submission sequences define the completion fence; resource retirement
+and shutdown wait for confirmed drain, retaining owners until process exit if
+drain is unconfirmed.
+
+## Native runtime core
+
+Payload cores (`__metadata__.format = "flare-payload"`) and legacy
+logical-resource cores (`"flare"` or `"flare-snapshot"`) are specified in
+[the core format design](../docs/core-format-design.md) and
+[runtime cores](../docs/runtime-core-design.md). Legacy primary files hold two
+1-D `U8` tensors—`flare.payload` (resources and padding, aligned to 4 KiB after a
+header capped at 64 KiB) followed by `flare.metadata` (the signed
+`ProtectedIndex`, capped at 128 MiB)—and an optional `flare.layout` tensor
+naming companion files.
+
+Native manifests with offloaded Engram tables use a shared host reader,
+rank-local readiness events, and two pinned payload frames with ready flags per
+table. Single-plane `BF16` tables store raw `embedding_width * 2`-byte rows with
+no scale plane (`scales` absent, `scale_buffer` empty, `scale_block == 0`,
+`global_scale == 0`). Single-plane `FP8_E4M3_GLOBAL` tables store raw
+`embedding_width`-byte FP8 E4M3 rows with no scale plane and a finite positive
+`global_scale`. `EngramHash.Method.IDENTITY` tables use `heads = 1`, empty
+`token_map` and hash arrays, `compressed_vocabulary == rows`, and GPU request
+delivery (`request_buffer`) publishing one `int64` row ID per token in
+`[0, stored_rows)` (partition-local when sharded) or `-1` for inactive slots;
+out-of-range IDs fail gathering. Each rank queues its readiness wait, compact
+H2D copies, and event record before launching the consumer; transfer `N + 1`
+waits on the compute-stream start event following graph `N` to protect reusable
+scratch, and a host frame is reused only after every participating rank
+completes its consumer. Shutdown drains row-copy, model, and completion streams,
+retaining owners on unconfirmed drain; the core memory budget counts both host
+staging frames once per shared rank group.
+
+An `EngramTable` using GPU `request_buffer` delivery may optionally declare
+`prefetch_buffer` (field `16`, unique buffer name up to 64 bytes). Every rank
+must back it with a contiguous stride-`[1]` 1-D `int64` `MappedHost` allocation,
+8-byte aligned, with rank-uniform length `3 <= shape[0] <= max_tokens *
+staged_heads + 2`. Its layout holds `cap = shape[0] - 2` opaque row IDs from the
+buffer base, the active row count at `nbytes - 16` (`int64`), and the
+release-published submission sequence at `nbytes - 8` (`int64`). The reader
+snapshots the mailbox after observing the synchronous `request_buffer` sequence
+and before signaling staging ready, charging the `cap * 8`-byte per-table warm
+queue against the core's host memory budget. Cores without `prefetch_buffer`
+serve unchanged without advisory warming.
+
+Schemas live in `proto/runtime_core.proto` and `proto/core.proto`; `prost-build`
+generates Rust bindings when building with `runtime-core` (requiring `protoc`).
+Regenerate checked-in Python bindings (`ignition/preparation/runtime_core_pb2.py`)
+with:
+
+```sh
+protoc --proto_path=helios/proto --python_out=ignition/preparation helios/proto/runtime_core.proto
+```
+
+Supported CUDA graph nodes are kernels, empty nodes, memset operations, named
+external event waits, and contiguous device-to-device copies; other node types
+and device-updatable kernels reject export.

@@ -1,0 +1,2066 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+use std::collections::{HashMap, HashSet};
+
+use crate::{BufferSpan, Error, ExecutionError, GraphBundle, Result};
+
+pub const ABI_VERSION: u32 = 6;
+pub const COMPLETION_METADATA_FIELDS: usize = 16;
+pub const DEFAULT_COMPLETION_TOKEN_CAPACITY: usize = 8;
+
+pub fn resolve_completion_token_capacity(value: u32) -> usize {
+    if value == 0 { DEFAULT_COMPLETION_TOKEN_CAPACITY } else { value as usize }
+}
+/// Upper bound on per-engine declared request lanes (`ExecutionManifest::max_active`).
+///
+/// Runtime allocations and input staging are sized from each core's declared `max_active` and
+/// `request_capacity()` (`max_active.next_power_of_two()`) rather than unconditionally
+/// materializing `REQUEST_LANES` rows. `ABI_VERSION` remains `6` because wire fields and device
+/// buffer layout formulas are already parameterized by `request_capacity()`.
+pub const REQUEST_LANES: usize = 1024;
+const LANE_WORDS: usize = REQUEST_LANES / 64;
+
+/// Fixed-width slot bitset covering physical request lanes `0..REQUEST_LANES`.
+///
+/// Ordering compares words from most significant to least significant so tie-breaking matches
+/// unsigned big-integer bitmask order identically to a scalar mask.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct LaneMask([u64; LANE_WORDS]);
+
+impl LaneMask {
+    pub const EMPTY: Self = Self([0; LANE_WORDS]);
+
+    #[inline]
+    pub const fn bit(slot: usize) -> Self {
+        assert!(slot < REQUEST_LANES, "request lane index out of range");
+        let mut words = [0; LANE_WORDS];
+        words[slot / 64] = 1u64 << (slot % 64);
+        Self(words)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    pub const fn from_u64(low: u64) -> Self {
+        let mut words = [0; LANE_WORDS];
+        words[0] = low;
+        Self(words)
+    }
+
+    #[inline]
+    pub fn is_empty(self) -> bool {
+        self.0 == [0; LANE_WORDS]
+    }
+
+    #[inline]
+    pub fn contains(self, slot: usize) -> bool {
+        slot < REQUEST_LANES && (self.0[slot / 64] & (1u64 << (slot % 64))) != 0
+    }
+
+    #[inline]
+    pub fn insert(&mut self, slot: usize) {
+        assert!(slot < REQUEST_LANES, "request lane index out of range");
+        self.0[slot / 64] |= 1u64 << (slot % 64);
+    }
+
+    #[inline]
+    pub fn with(mut self, slot: usize) -> Self {
+        self.insert(slot);
+        self
+    }
+
+    #[inline]
+    pub fn without(mut self, slot: usize) -> Self {
+        if slot < REQUEST_LANES {
+            self.0[slot / 64] &= !(1u64 << (slot % 64));
+        }
+        self
+    }
+
+    #[inline]
+    pub fn count_ones(self) -> u32 {
+        let mut total = 0u32;
+        let mut i = 0;
+        while i < LANE_WORDS {
+            total += self.0[i].count_ones();
+            i += 1;
+        }
+        total
+    }
+
+    #[inline]
+    pub fn count_before(self, slot: usize) -> usize {
+        assert!(slot <= REQUEST_LANES, "request lane index out of range");
+        let full = slot / 64;
+        let rem = slot % 64;
+        let mut total = 0usize;
+        for word in &self.0[..full] {
+            total += word.count_ones() as usize;
+        }
+        if rem != 0 {
+            total += (self.0[full] & ((1u64 << rem) - 1)).count_ones() as usize;
+        }
+        total
+    }
+
+    #[inline]
+    pub fn iter(self) -> impl Iterator<Item = usize> {
+        let mut word_idx = 0usize;
+        let mut current = self.0[0];
+        std::iter::from_fn(move || {
+            while current == 0 {
+                word_idx += 1;
+                if word_idx == LANE_WORDS {
+                    return None;
+                }
+                current = self.0[word_idx];
+            }
+            let bit = current.trailing_zeros() as usize;
+            current &= current - 1;
+            Some(word_idx * 64 + bit)
+        })
+    }
+}
+
+impl Ord for LaneMask {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        for i in (0..LANE_WORDS).rev() {
+            match self.0[i].cmp(&other.0[i]) {
+                std::cmp::Ordering::Equal => continue,
+                ordering => return ordering,
+            }
+        }
+        std::cmp::Ordering::Equal
+    }
+}
+
+impl PartialOrd for LaneMask {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl std::ops::BitOr for LaneMask {
+    type Output = Self;
+    #[inline]
+    fn bitor(mut self, rhs: Self) -> Self {
+        self |= rhs;
+        self
+    }
+}
+
+impl std::ops::BitOrAssign for LaneMask {
+    #[inline]
+    fn bitor_assign(&mut self, rhs: Self) {
+        for i in 0..LANE_WORDS {
+            self.0[i] |= rhs.0[i];
+        }
+    }
+}
+
+impl std::ops::BitAnd for LaneMask {
+    type Output = Self;
+    #[inline]
+    fn bitand(mut self, rhs: Self) -> Self {
+        for i in 0..LANE_WORDS {
+            self.0[i] &= rhs.0[i];
+        }
+        self
+    }
+}
+
+impl FromIterator<usize> for LaneMask {
+    fn from_iter<T: IntoIterator<Item = usize>>(iter: T) -> Self {
+        let mut mask = Self::EMPTY;
+        for slot in iter {
+            mask.insert(slot);
+        }
+        mask
+    }
+}
+/// Graph name prefix reserved for the narrow (low-concurrency TP-attention + EP-local-MoE)
+/// catalog embedded alongside the wide catalog in a dual-catalog DP-EP core.
+pub const NARROW_GRAPH_PREFIX: &str = "narrow-";
+
+pub fn is_narrow_graph_name(name: &str) -> bool {
+    name.starts_with(NARROW_GRAPH_PREFIX)
+}
+pub const MAX_TOP_LOGPROBS: usize = 20;
+pub const MAX_LOGPROB_TOKEN_IDS: usize = 128;
+// Each token/logprob pair occupies two int32 words, starting with the chosen token.
+pub const LOGPROB_PAIR_FIELDS: usize = 2;
+pub const LOGPROB_FIELDS: usize = LOGPROB_PAIR_FIELDS * (1 + MAX_LOGPROB_TOKEN_IDS);
+pub const PROMPT_FIELDS: usize = 3 + 2 * MAX_TOP_LOGPROBS;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Dtype {
+    Bool,
+    Uint8,
+    Float8E4m3fn,
+    Int32,
+    Int64,
+    Float32,
+    Float16,
+    Bfloat16,
+}
+
+impl Dtype {
+    pub fn size(self) -> usize {
+        match self {
+            Self::Bool | Self::Uint8 | Self::Float8E4m3fn => 1,
+            Self::Float16 | Self::Bfloat16 => 2,
+            Self::Int32 | Self::Float32 => 4,
+            Self::Int64 => 8,
+        }
+    }
+}
+
+impl TryFrom<&str> for Dtype {
+    type Error = crate::Error;
+    fn try_from(value: &str) -> Result<Self> {
+        match value {
+            "bool" => Ok(Self::Bool),
+            "uint8" => Ok(Self::Uint8),
+            "float8_e4m3fn" => Ok(Self::Float8E4m3fn),
+            "int32" => Ok(Self::Int32),
+            "int64" => Ok(Self::Int64),
+            "float32" => Ok(Self::Float32),
+            "float16" => Ok(Self::Float16),
+            "bfloat16" => Ok(Self::Bfloat16),
+            _ => Err(Error::execution(
+                ExecutionError::Manifest,
+                format!("unsupported buffer dtype {value:?}"),
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum GraphKind {
+    Init,
+    Restore,
+    Snapshot,
+    Prefill,
+    TerminalPrefill,
+    ScoredPrefill,
+    Decode,
+    Speculative,
+    Mixed,
+    Resume,
+    Vision,
+}
+
+impl GraphKind {
+    pub fn is_prefill(self) -> bool {
+        matches!(self, Self::Prefill | Self::TerminalPrefill | Self::ScoredPrefill)
+    }
+
+    pub fn pipelines(self) -> bool {
+        matches!(self, Self::Decode | Self::Speculative | Self::Prefill)
+    }
+
+    pub fn samples(self) -> bool {
+        self.is_text_forward()
+    }
+
+    pub(crate) fn is_text_forward(self) -> bool {
+        matches!(
+            self,
+            Self::Prefill
+                | Self::TerminalPrefill
+                | Self::ScoredPrefill
+                | Self::Resume
+                | Self::Decode
+                | Self::Speculative
+                | Self::Mixed
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub enum SamplingMode {
+    General,
+}
+
+impl TryFrom<&str> for SamplingMode {
+    type Error = crate::Error;
+
+    fn try_from(value: &str) -> Result<Self> {
+        match value {
+            "general" => Ok(Self::General),
+            _ => Err(Error::execution(
+                ExecutionError::Manifest,
+                format!("unsupported graph sampling mode {value:?}"),
+            )),
+        }
+    }
+}
+
+impl TryFrom<&str> for GraphKind {
+    type Error = crate::Error;
+    fn try_from(value: &str) -> Result<Self> {
+        match value {
+            "init" => Ok(Self::Init),
+            "restore" => Ok(Self::Restore),
+            "snapshot" => Ok(Self::Snapshot),
+            "prefill" => Ok(Self::Prefill),
+            "terminal_prefill" => Ok(Self::TerminalPrefill),
+            "scored_prefill" => Ok(Self::ScoredPrefill),
+            "decode" => Ok(Self::Decode),
+            "speculative" => Ok(Self::Speculative),
+            "mixed" => Ok(Self::Mixed),
+            "resume" => Ok(Self::Resume),
+            "vision" => Ok(Self::Vision),
+            _ => Err(Error::execution(
+                ExecutionError::Manifest,
+                format!("unsupported graph kind {value:?}"),
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PrefixAllocation {
+    Host,
+    Gpu,
+}
+
+/// Structural execution role of a `GraphKind::Speculative` graph within a manifest.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum SpeculativeRole {
+    /// Width-one continuation (`token_capacity == 1, draft_tokens == 0`).
+    WidthOne,
+    /// Single-launch proposal + verification round (`token_capacity > 1`).
+    Fused,
+    /// Phase-1 split draft proposal (`token_capacity > 1, packed_token_capacity == batch_capacity, confidence_width == draft_tokens > 0`), paired with a `SplitVerify`.
+    SplitProposal,
+    /// Phase-2 split target verification (`token_capacity > 1, packed_token_capacity > batch_capacity, confidence_width == 0`), paired with a `SplitProposal`.
+    SplitVerify,
+}
+
+/// Structural cross-rank collective barrier class for data-parallel / expert-parallel scheduling.
+#[cfg(any(feature = "server", test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub(crate) enum CollectiveClass {
+    /// Rank-local state maintenance or vision encoding without an expert-parallel collective.
+    RankLocal,
+    /// Non-terminal prefill stopping at the encoder boundary (manifest also declares a matching `TerminalPrefill` twin).
+    EncoderOnly,
+    /// Full main-model forward collective (decode, non-draft/width-one speculative, split verification, terminal/unpaired/scored prefill, width-one mixed).
+    FullMainOnly,
+    /// Draft-only collective (paired phase-1 split speculative proposal).
+    DraftOnly,
+    /// Fused draft + main collective (learned-draft fused speculative with `token_capacity > 1 && draft_tokens > 0`, or speculative mixed with `token_capacity > 1`).
+    DraftAndMain,
+}
+
+/// Reserved output buffer name for phase-1 split speculative draft token IDs.
+pub(crate) const PACKED_GRAMMAR_DRAFTS: &str = "packed_grammar_drafts";
+/// Reserved input buffer name for phase-2 split speculative per-position grammar masks.
+pub(crate) const PACKED_GRAMMAR_MASK: &str = "packed_grammar_mask";
+
+/// Geometry of optional per-position packed grammar buffers for split verification.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PackedGrammarLayout {
+    pub batch_capacity: usize,
+    pub width: usize,
+    pub draft_depth: usize,
+    pub mask_words: usize,
+}
+
+/// Validated geometry of both paired packed-grammar buffers with independent batch extents.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ValidatedPackedGrammar {
+    pub(super) drafts_batch_capacity: usize,
+    pub(super) mask_batch_capacity: usize,
+    pub(super) width: usize,
+    pub(super) draft_depth: usize,
+    pub(super) mask_words: usize,
+}
+
+impl ValidatedPackedGrammar {
+    pub(super) fn layout(self) -> PackedGrammarLayout {
+        PackedGrammarLayout {
+            batch_capacity: self.drafts_batch_capacity.min(self.mask_batch_capacity),
+            width: self.width,
+            draft_depth: self.draft_depth,
+            mask_words: self.mask_words,
+        }
+    }
+}
+
+/// Structural predicate identifying a phase-1 split speculative proposal shape.
+pub fn is_split_proposal_shape(
+    kind: GraphKind,
+    batch: usize,
+    tokens: usize,
+    packed: usize,
+    drafts: usize,
+    confidence_width: usize,
+) -> bool {
+    kind == GraphKind::Speculative
+        && tokens > 1
+        && packed == batch
+        && drafts > 0
+        && confidence_width == drafts
+}
+
+/// Structural predicate identifying a phase-2 split speculative verification shape.
+pub(crate) fn is_split_verify_shape(
+    kind: GraphKind,
+    batch: usize,
+    tokens: usize,
+    packed: usize,
+    drafts: usize,
+    confidence_width: usize,
+) -> bool {
+    kind == GraphKind::Speculative
+        && tokens > 1
+        && packed > batch
+        && drafts > 0
+        && confidence_width == 0
+}
+
+#[derive(Clone, Debug)]
+pub struct BufferDescriptor {
+    pub name: String,
+    pub address: usize,
+    pub nbytes: usize,
+    pub dtype: Dtype,
+    pub shape: Vec<usize>,
+    pub strides: Vec<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub struct InputBinding {
+    pub buffer_name: String,
+    pub host_offset: usize,
+    pub nbytes: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(any(feature = "frontend", feature = "runtime-core"), derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(deny_unknown_fields))]
+pub struct TunedBinding {
+    pub buffer: String,
+    pub tuning_graph: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct TuningGraphDescriptor {
+    pub name: String,
+    pub handle: usize,
+    pub outputs: Vec<String>,
+    pub status_buffer: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct GraphDescriptor {
+    /// Confidence prefixes produced per request in the completion frame.
+    pub confidence_width: usize,
+    /// Proposal depth of a complete speculative round.
+    pub draft_tokens: usize,
+    pub name: String,
+    pub kind: GraphKind,
+    pub sampling_mode: SamplingMode,
+    pub handle: usize,
+    pub batch_capacity: usize,
+    pub token_capacity: usize,
+    /// Physical target-token rows; explicit for every speculative operation.
+    pub packed_token_capacity: usize,
+    /// Prompt capacity for a mixed graph; zero for every other operation.
+    pub prefill_capacity: usize,
+    /// Zero denotes an indeterminate duration.
+    pub estimated_duration_ns: u64,
+    pub input_bindings: Vec<InputBinding>,
+    pub tuned_bindings: Vec<TunedBinding>,
+}
+
+impl GraphDescriptor {
+    pub fn is_narrow(&self) -> bool {
+        is_narrow_graph_name(&self.name)
+    }
+
+    /// True when this graph's shape matches phase-1 split speculative proposal.
+    pub fn is_split_proposal(&self) -> bool {
+        is_split_proposal_shape(
+            self.kind,
+            self.batch_capacity,
+            self.token_capacity,
+            self.packed_token_capacity,
+            self.draft_tokens,
+            self.confidence_width,
+        )
+    }
+
+    /// True when this graph's shape matches phase-2 split speculative verification.
+    pub fn is_split_verify_shape(&self) -> bool {
+        is_split_verify_shape(
+            self.kind,
+            self.batch_capacity,
+            self.token_capacity,
+            self.packed_token_capacity,
+            self.draft_tokens,
+            self.confidence_width,
+        )
+    }
+
+    /// True when this graph binds the per-position packed verification grammar mask.
+    pub fn binds_packed_grammar_mask(&self) -> bool {
+        self.input_bindings
+            .iter()
+            .any(|binding| binding.buffer_name == PACKED_GRAMMAR_MASK)
+    }
+
+    pub fn packed_tokens(&self) -> usize {
+        if self.packed_token_capacity != 0 {
+            return self.packed_token_capacity;
+        }
+        if self.kind == GraphKind::Mixed {
+            self.prefill_capacity.saturating_add(
+                self.batch_capacity
+                    .saturating_sub(1)
+                    .saturating_mul(self.token_capacity),
+            )
+        } else {
+            self.batch_capacity.saturating_mul(self.token_capacity)
+        }
+    }
+}
+
+/// A check every completed frame passes before its results are published: a transport for
+/// collectives between hosts that failed leaves the frame's results untrustworthy.
+#[derive(Clone)]
+pub struct CollectiveHealth(pub std::sync::Arc<dyn Fn() -> crate::Result<()> + Send + Sync>);
+
+impl std::fmt::Debug for CollectiveHealth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CollectiveHealth")
+    }
+}
+
+/// Per-rank health check for prepared `AsyncTransfer` channels: any latched fatal transfer fault
+/// or unexpected channel stop invalidates startup tuning, graph submission, and frame completions.
+#[derive(Clone)]
+pub struct AsyncTransferHealth {
+    check: std::sync::Arc<dyn Fn(bool) -> crate::Result<()> + Send + Sync>,
+}
+
+impl AsyncTransferHealth {
+    /// Construct a health check whose closure receives `allow_paused`: `false` during awake
+    /// serving (requiring `Running`), `true` during sleep or sleep/wake transitions (allowing
+    /// `Idle` / `Draining` while still failing on fatal faults, `Stopped`, or `FailedDrain`).
+    pub fn with_pause_mode(
+        check: std::sync::Arc<dyn Fn(bool) -> crate::Result<()> + Send + Sync>,
+    ) -> Self {
+        Self { check }
+    }
+
+    /// Construct a health check that runs the same predicate in awake and paused modes.
+    pub fn new(check: std::sync::Arc<dyn Fn() -> crate::Result<()> + Send + Sync>) -> Self {
+        Self {
+            check: std::sync::Arc::new(move |_allow_paused| check()),
+        }
+    }
+
+    pub fn check(&self) -> crate::Result<()> {
+        (self.check)(false)
+    }
+
+    pub fn check_allowing_paused(&self) -> crate::Result<()> {
+        (self.check)(true)
+    }
+}
+
+impl std::fmt::Debug for AsyncTransferHealth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AsyncTransferHealth")
+    }
+}
+
+/// Lifecycle state of a persistent worker graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core", feature = "server"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core", feature = "server"),
+    serde(rename_all = "snake_case")
+)]
+pub enum WorkerState {
+    /// Worker resources are bound and ready; the worker graph has not been launched.
+    Idle,
+    /// Worker graph was launched once on `worker_stream` and is active.
+    Running,
+    /// Stop flag was signaled and `worker_stream` is draining.
+    Draining,
+    /// Worker either never launched or observed `stop_flag == 1` and drained cleanly.
+    Stopped,
+    /// `worker_stream` failed to drain; GPU resources must remain retained until process exit.
+    FailedDrain,
+}
+
+impl WorkerState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Running => "running",
+            Self::Draining => "draining",
+            Self::Stopped => "stopped",
+            Self::FailedDrain => "failed_drain",
+        }
+    }
+
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Running)
+    }
+
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::Idle => 0,
+            Self::Running => 1,
+            Self::Draining => 2,
+            Self::Stopped => 3,
+            Self::FailedDrain => 4,
+        }
+    }
+
+    pub const fn from_u8(value: u8) -> Self {
+        match value {
+            0 => Self::Idle,
+            1 => Self::Running,
+            2 => Self::Draining,
+            3 => Self::Stopped,
+            _ => Self::FailedDrain,
+        }
+    }
+}
+
+/// Lock-free telemetry snapshot from a prepared persistent worker graph.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core", feature = "server"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct PersistentWorkerSnapshot {
+    pub name: String,
+    pub worker_sm_count: u32,
+    pub state: WorkerState,
+    pub counters: Vec<u64>,
+}
+
+/// Read-only handle for sampling persistent worker telemetry from metrics, HTTP, or TUI threads.
+#[derive(Clone)]
+pub struct PersistentWorkerReader {
+    snapshot: std::sync::Arc<dyn Fn() -> PersistentWorkerSnapshot + Send + Sync>,
+}
+
+impl PersistentWorkerReader {
+    pub fn new(
+        snapshot: std::sync::Arc<dyn Fn() -> PersistentWorkerSnapshot + Send + Sync>,
+    ) -> Self {
+        Self { snapshot }
+    }
+
+    pub fn snapshot(&self) -> PersistentWorkerSnapshot {
+        (self.snapshot)()
+    }
+}
+
+impl std::fmt::Debug for PersistentWorkerReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PersistentWorkerReader")
+    }
+}
+
+/// Lifecycle hooks shared between a manifest and its owning `NativeResources` for launching,
+/// draining, and reading mapped-host counters from a prepared persistent worker graph.
+#[derive(Clone)]
+pub struct PersistentWorkerControl {
+    start: std::sync::Arc<dyn Fn() -> Result<()> + Send + Sync>,
+    stop: std::sync::Arc<dyn Fn() -> Result<()> + Send + Sync>,
+    metrics: std::sync::Arc<dyn Fn() -> Option<Vec<u64>> + Send + Sync>,
+    snapshot: std::sync::Arc<dyn Fn() -> PersistentWorkerSnapshot + Send + Sync>,
+}
+
+impl PersistentWorkerControl {
+    pub fn new(
+        start: std::sync::Arc<dyn Fn() -> Result<()> + Send + Sync>,
+        stop: std::sync::Arc<dyn Fn() -> Result<()> + Send + Sync>,
+        metrics: std::sync::Arc<dyn Fn() -> Option<Vec<u64>> + Send + Sync>,
+        snapshot: std::sync::Arc<dyn Fn() -> PersistentWorkerSnapshot + Send + Sync>,
+    ) -> Self {
+        Self {
+            start,
+            stop,
+            metrics,
+            snapshot,
+        }
+    }
+
+    pub fn start(&self) -> Result<()> {
+        (self.start)()
+    }
+
+    pub fn stop(&self) -> Result<()> {
+        (self.stop)()
+    }
+
+    pub fn metrics(&self) -> Option<Vec<u64>> {
+        (self.metrics)()
+    }
+
+    pub fn snapshot(&self) -> PersistentWorkerSnapshot {
+        (self.snapshot)()
+    }
+
+    pub fn reader(&self) -> PersistentWorkerReader {
+        PersistentWorkerReader::new(std::sync::Arc::clone(&self.snapshot))
+    }
+}
+
+impl std::fmt::Debug for PersistentWorkerControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PersistentWorkerControl")
+    }
+}
+
+/// Prepared persistent worker graph bound to a partitioned CUDA green context.
+#[derive(Clone, Debug)]
+pub struct PersistentWorkerDescriptor {
+    /// Positive SM count requested for the worker green context partition.
+    pub worker_sm_count: u32,
+    /// Dedicated worker graph name, disjoint from serving and startup tuning graphs.
+    pub graph: String,
+    /// Instantiated CUgraphExec handle for the worker graph.
+    pub handle: usize,
+    /// Mapped-host allocation name holding the 32-bit atomic stop flag.
+    pub stop_flag_allocation: String,
+    /// 4-byte aligned byte offset of the stop flag inside `stop_flag_allocation`.
+    pub stop_flag_offset: usize,
+    /// Resolved host-visible address of the 32-bit stop flag.
+    pub stop_flag_address: usize,
+    /// Optional mapped-host allocation name holding `metrics_count` 64-bit counters.
+    pub metrics_allocation: Option<String>,
+    /// 8-byte aligned byte offset of the counter array inside `metrics_allocation`.
+    pub metrics_offset: usize,
+    /// Resolved host-visible address of the 64-bit counter array, or 0 when absent.
+    pub metrics_address: usize,
+    /// Number of 64-bit counters at `metrics_address`, or 0 when absent.
+    pub metrics_count: usize,
+    /// Shared lifecycle controller bound by `NativeResources`.
+    pub control: Option<PersistentWorkerControl>,
+}
+
+impl PersistentWorkerDescriptor {
+    pub fn snapshot(&self) -> Option<PersistentWorkerSnapshot> {
+        self.control.as_ref().map(PersistentWorkerControl::snapshot)
+    }
+
+    pub fn reader(&self) -> Option<PersistentWorkerReader> {
+        self.control.as_ref().map(PersistentWorkerControl::reader)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ExecutionManifest {
+    pub engram: Option<crate::engram::Binding>,
+    /// Present when this rank's graphs launch collectives over a transport between hosts.
+    pub collectives: Option<CollectiveHealth>,
+    /// Present when this rank owns `AsyncTransfer` channels whose fatal faults invalidate
+    /// startup tuning, graph submission, and frame completions.
+    pub async_transfers: Option<AsyncTransferHealth>,
+    /// This rank's prefix checkpoint storage, present after cache allocation.
+    pub cache: Option<flare_selene::CacheGeometry>,
+    /// Host prefix store resources shared by every rank, present when configured.
+    pub offload: Option<crate::offload::Binding>,
+    pub abi_version: u32,
+    pub completion_token_capacity: usize,
+    pub context: usize,
+    pub device: i32,
+    pub max_active: usize,
+    pub input_frame_bytes: usize,
+    /// Number of asynchronous transfer channels declared by this rank's execution contract.
+    pub async_transfer_channels: usize,
+    /// Signed rank module owned by the CUDA context for the executor's lifetime.
+    pub queued_upload_module: Option<usize>,
+    pub buffers: Vec<BufferDescriptor>,
+    pub graphs: Vec<GraphDescriptor>,
+    /// True for each graph index whose reconstructed CUDA graph contains at least
+    /// one `Node::Copy` endpoint in peer memory (`Memory::Peer`). Empty when not
+    /// populated (e.g. non-core manifests); absent entries default to `false`.
+    pub peer_copy_graphs: Vec<bool>,
+    pub tuning_graphs: Vec<TuningGraphDescriptor>,
+    /// Optional dedicated persistent worker graphs launched once after startup tuning.
+    pub persistent_workers: Vec<PersistentWorkerDescriptor>,
+}
+
+/// Shared geometry check for Contract 3 packed multi-request prefill (`Prefill` / `TerminalPrefill`,
+/// `batch >= 2`). Enforces `2 <= batch <= max_batch`, `1 <= width <= packed`, 64-aligned `packed`
+/// within `[max(64, batch), min(batch * width, i32::MAX)]`, and optional `packed <= max_chunk`.
+pub(crate) fn valid_packed_prefill_geometry(
+    batch: usize,
+    width: usize,
+    packed: usize,
+    max_batch: usize,
+    max_chunk: Option<usize>,
+) -> bool {
+    (2..=max_batch).contains(&batch)
+        && width > 0
+        && width <= packed
+        && packed >= batch
+        && packed <= batch.saturating_mul(width)
+        && packed >= 64
+        && packed.is_multiple_of(64)
+        && packed <= i32::MAX as usize
+        && max_chunk.is_none_or(|chunk| packed <= chunk)
+}
+
+impl ExecutionManifest {
+    /// Verify that every `AsyncTransfer` channel owned by this rank remains healthy and running.
+    pub fn check_async_transfers(&self) -> Result<()> {
+        if let Some(health) = &self.async_transfers {
+            health.check()?;
+        }
+        Ok(())
+    }
+
+    fn validate_persistent_workers(&self) -> Result<()> {
+        if self.persistent_workers.len() > 1 {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "at most one persistent worker is supported per rank",
+            ));
+        }
+        let Some(worker) = self.persistent_workers.first() else {
+            return Ok(());
+        };
+        if worker.worker_sm_count == 0 {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "persistent worker requires a positive worker_sm_count",
+            ));
+        }
+        if worker.graph.is_empty()
+            || self.graphs.iter().any(|g| g.name == worker.graph)
+            || self.tuning_graphs.iter().any(|g| g.name == worker.graph)
+        {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "persistent worker graph name must be nonempty and distinct from serving and tuning graphs",
+            ));
+        }
+        if worker.stop_flag_allocation.is_empty()
+            || worker.stop_flag_offset % 4 != 0
+            || worker.stop_flag_address == 0
+            || worker.stop_flag_address % 4 != 0
+            || worker.stop_flag_address.checked_add(4).is_none()
+        {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "persistent worker stop flag must have a nonzero 4-byte aligned address",
+            ));
+        }
+        match (worker.metrics_allocation.as_deref(), worker.metrics_count) {
+            (None, 0) => {
+                if worker.metrics_offset != 0 || worker.metrics_address != 0 {
+                    return Err(Error::execution(
+                        ExecutionError::Manifest,
+                        "persistent worker metrics offset and address must be zero when metrics are absent",
+                    ));
+                }
+            }
+            (Some(_), 0) => {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    "persistent worker metrics reference requires a positive metrics_count",
+                ));
+            }
+            (None, _) => {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    "persistent worker metrics_count requires a metrics reference",
+                ));
+            }
+            (Some(alloc), count) => {
+                let bytes = count.checked_mul(8).ok_or_else(|| {
+                    Error::execution(
+                        ExecutionError::Manifest,
+                        "persistent worker metrics size overflow",
+                    )
+                })?;
+                if alloc.is_empty()
+                    || worker.metrics_offset % 8 != 0
+                    || worker.metrics_address == 0
+                    || worker.metrics_address % 8 != 0
+                    || worker.metrics_address.checked_add(bytes).is_none()
+                {
+                    return Err(Error::execution(
+                        ExecutionError::Manifest,
+                        "persistent worker metrics must have a nonzero 8-byte aligned address",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_tuning(&self) -> Result<()> {
+        let host_inputs: HashSet<_> = self.graphs.iter().flat_map(|graph|
+            graph.input_bindings.iter().map(|binding| binding.buffer_name.as_str())).collect();
+        let mut names: HashSet<&str> = self.graphs.iter().map(|graph| graph.name.as_str()).collect();
+        let mut producers = HashMap::new();
+        let mut statuses = HashSet::new();
+        for graph in &self.tuning_graphs {
+            if graph.name.is_empty() || !names.insert(&graph.name) || graph.outputs.is_empty() {
+                return Err("tuning graphs require unique names and persistent outputs".into());
+            }
+            let status = self.buffer(&graph.status_buffer)?;
+            if status.dtype != Dtype::Int32 || status.shape != [1] || status.strides != [1]
+                || !statuses.insert(graph.status_buffer.as_str()) {
+                return Err("tuning status requires a unique int32[1] buffer".into());
+            }
+            for output in &graph.outputs {
+                self.buffer(output)?;
+                if producers.insert(output.as_str(), graph.name.as_str()).is_some() {
+                    return Err("tuning outputs require exactly one producer".into());
+                }
+            }
+        }
+        for name in producers.keys().chain(statuses.iter()) {
+            if host_inputs.contains(name)
+                || matches!(
+                    *name,
+                    "completion_records"
+                        | "completion_logprobs"
+                        | "prompt_logprobs"
+                        | "proposal_confidence"
+                        | "completion_speculative_survival"
+                        | "readiness_timestamps"
+                        | PACKED_GRAMMAR_DRAFTS
+                        | PACKED_GRAMMAR_MASK
+                )
+            {
+                return Err("tuning storage cannot overlap request transport storage".into());
+            }
+        }
+        if statuses.iter().any(|name| producers.contains_key(name)) {
+            return Err("tuning status cannot also be a tuning output".into());
+        }
+        for graph in &self.graphs {
+            let mut bindings = HashSet::new();
+            for binding in &graph.tuned_bindings {
+                if !bindings.insert(&binding.buffer)
+                    || producers.get(binding.buffer.as_str()) != Some(&binding.tuning_graph.as_str()) {
+                    return Err("tuned bindings must name their exact persistent output producer".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn referenced_tuning_graphs(&self) -> Vec<usize> {
+        let referenced: HashSet<_> = self.graphs.iter().flat_map(|graph|
+            graph.tuned_bindings.iter().map(|binding| binding.tuning_graph.as_str())).collect();
+        self.tuning_graphs.iter().enumerate().filter_map(|(index, graph)|
+            referenced.contains(graph.name.as_str()).then_some(index)).collect()
+    }
+
+    pub fn completion_fields(&self) -> usize {
+        COMPLETION_METADATA_FIELDS + self.completion_token_capacity
+    }
+
+    pub fn request_capacity(&self) -> usize {
+        self.max_active.next_power_of_two()
+    }
+
+    pub fn completion_bytes(&self) -> usize {
+        self.request_capacity() * self.completion_fields() * 8
+    }
+
+    /// Structural predicate identifying a phase-2 split speculative verification shape.
+    pub fn is_split_verify_shape(
+        kind: GraphKind,
+        batch: usize,
+        tokens: usize,
+        packed: usize,
+        drafts: usize,
+        confidence_width: usize,
+    ) -> bool {
+        is_split_verify_shape(kind, batch, tokens, packed, drafts, confidence_width)
+    }
+
+    /// Single-pass set of `(is_narrow, batch, tokens, drafts, sampling_mode)` keys that have both
+    /// a phase-1 split proposal and a phase-2 split verifier in this manifest.
+    pub(crate) fn split_pair_keys(&self) -> HashSet<(bool, usize, usize, usize, SamplingMode)> {
+        let mut proposals = HashSet::new();
+        let mut verifiers = HashSet::new();
+        for graph in &self.graphs {
+            if graph.kind != GraphKind::Speculative
+                || graph.token_capacity <= 1
+                || graph.draft_tokens == 0
+            {
+                continue;
+            }
+            let key = (
+                graph.is_narrow(),
+                graph.batch_capacity,
+                graph.token_capacity,
+                graph.draft_tokens,
+                graph.sampling_mode,
+            );
+            if graph.is_split_proposal() {
+                proposals.insert(key);
+            } else if graph.is_split_verify_shape() {
+                verifiers.insert(key);
+            }
+        }
+        proposals.intersection(&verifiers).copied().collect()
+    }
+
+    /// Precomputed per-graph paired `SplitProposal` classification indexed by graph index.
+    pub fn split_proposal_flags(&self) -> Vec<bool> {
+        let split_pairs = self.split_pair_keys();
+        self.graphs
+            .iter()
+            .map(|graph| {
+                Self::speculative_role_with_pairs(graph, &split_pairs)
+                    == Some(SpeculativeRole::SplitProposal)
+            })
+            .collect()
+    }
+
+    /// Precomputed per-graph paired `SplitVerify` classification indexed by graph index.
+    pub(super) fn split_verify_flags(&self) -> Vec<bool> {
+        let split_pairs = self.split_pair_keys();
+        self.graphs
+            .iter()
+            .map(|graph| {
+                Self::speculative_role_with_pairs(graph, &split_pairs)
+                    == Some(SpeculativeRole::SplitVerify)
+            })
+            .collect()
+    }
+
+    /// True when the manifest declares a paired phase-1 split proposal and phase-2 split verifier
+    /// for `(is_narrow, batch, tokens, drafts, sampling_mode)`.
+    pub fn has_split_pair(
+        &self,
+        is_narrow: bool,
+        batch: usize,
+        tokens: usize,
+        drafts: usize,
+        sampling_mode: SamplingMode,
+    ) -> bool {
+        if tokens <= 1 || drafts == 0 {
+            return false;
+        }
+        let mut has_proposal = false;
+        let mut has_verify = false;
+        for graph in &self.graphs {
+            if graph.kind != GraphKind::Speculative
+                || graph.batch_capacity != batch
+                || graph.token_capacity != tokens
+                || graph.draft_tokens != drafts
+                || graph.sampling_mode != sampling_mode
+                || graph.is_narrow() != is_narrow
+            {
+                continue;
+            }
+            if graph.is_split_proposal() {
+                has_proposal = true;
+            } else if graph.is_split_verify_shape() {
+                has_verify = true;
+            }
+            if has_proposal && has_verify {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Structural role of a speculative graph within this manifest, or `None` for non-speculative kinds.
+    ///
+    /// A `SplitProposal` (`P == B, confidence_width == D > 0`) and `SplitVerify` (`P > B, confidence_width == 0`)
+    /// are classified as split roles only when both phases exist for the same
+    /// `(is_narrow, batch, width, drafts, sampling_mode)`, leaving single-phase catalogs unchanged.
+    pub fn speculative_role(&self, graph: &GraphDescriptor) -> Option<SpeculativeRole> {
+        if graph.kind != GraphKind::Speculative {
+            return None;
+        }
+        if graph.token_capacity == 1 {
+            return Some(SpeculativeRole::WidthOne);
+        }
+        if graph.is_split_proposal() {
+            return Some(
+                if self.has_split_pair(
+                    graph.is_narrow(),
+                    graph.batch_capacity,
+                    graph.token_capacity,
+                    graph.draft_tokens,
+                    graph.sampling_mode,
+                ) {
+                    SpeculativeRole::SplitProposal
+                } else {
+                    SpeculativeRole::Fused
+                },
+            );
+        }
+        if graph.is_split_verify_shape() {
+            return Some(
+                if self.has_split_pair(
+                    graph.is_narrow(),
+                    graph.batch_capacity,
+                    graph.token_capacity,
+                    graph.draft_tokens,
+                    graph.sampling_mode,
+                ) {
+                    SpeculativeRole::SplitVerify
+                } else {
+                    SpeculativeRole::Fused
+                },
+            );
+        }
+        Some(SpeculativeRole::Fused)
+    }
+
+    /// Same as [`Self::speculative_role`] using a precomputed [`Self::split_pair_keys`] set.
+    pub fn speculative_role_with_pairs(
+        graph: &GraphDescriptor,
+        split_pairs: &HashSet<(bool, usize, usize, usize, SamplingMode)>,
+    ) -> Option<SpeculativeRole> {
+        if graph.kind != GraphKind::Speculative {
+            return None;
+        }
+        if graph.token_capacity == 1 {
+            return Some(SpeculativeRole::WidthOne);
+        }
+        if graph.is_split_proposal() {
+            let key = (
+                graph.is_narrow(),
+                graph.batch_capacity,
+                graph.token_capacity,
+                graph.draft_tokens,
+                graph.sampling_mode,
+            );
+            return Some(if split_pairs.contains(&key) {
+                SpeculativeRole::SplitProposal
+            } else {
+                SpeculativeRole::Fused
+            });
+        }
+        if graph.is_split_verify_shape() {
+            let key = (
+                graph.is_narrow(),
+                graph.batch_capacity,
+                graph.token_capacity,
+                graph.draft_tokens,
+                graph.sampling_mode,
+            );
+            return Some(if split_pairs.contains(&key) {
+                SpeculativeRole::SplitVerify
+            } else {
+                SpeculativeRole::Fused
+            });
+        }
+        Some(SpeculativeRole::Fused)
+    }
+
+    pub fn is_split_proposal(&self, graph: &GraphDescriptor) -> bool {
+        graph.is_split_proposal()
+            && self.has_split_pair(
+                graph.is_narrow(),
+                graph.batch_capacity,
+                graph.token_capacity,
+                graph.draft_tokens,
+                graph.sampling_mode,
+            )
+    }
+
+    pub fn is_split_verify(&self, graph: &GraphDescriptor) -> bool {
+        graph.is_split_verify_shape()
+            && self.has_split_pair(
+                graph.is_narrow(),
+                graph.batch_capacity,
+                graph.token_capacity,
+                graph.draft_tokens,
+                graph.sampling_mode,
+            )
+    }
+
+    /// True when executing `graph` consumes offloaded embedding-table staging rows.
+    /// Phase-1 split proposals run only draft layers and do not consume target-layer embedding events.
+    pub fn graph_consumes_engram(&self, graph: &GraphDescriptor) -> bool {
+        crate::engram::consumes(graph.kind) && !self.is_split_proposal(graph)
+    }
+
+    /// Shared validator for the paired `packed_grammar_drafts` and `packed_grammar_mask` buffers.
+    /// Keeps their batch extents separate so unmasked proposals and mask-binding verifiers are
+    /// each checked against their own buffer.
+    pub(super) fn validate_packed_grammar_buffers(&self) -> Result<Option<ValidatedPackedGrammar>> {
+        let drafts = self.buffers.iter().find(|b| b.name == PACKED_GRAMMAR_DRAFTS);
+        let mask = self.buffers.iter().find(|b| b.name == PACKED_GRAMMAR_MASK);
+        let (drafts, mask) = match (drafts, mask) {
+            (None, None) => return Ok(None),
+            (Some(d), Some(m)) => (d, m),
+            _ => {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    "packed_grammar_drafts and packed_grammar_mask must be declared as a pair",
+                ));
+            }
+        };
+        if drafts.dtype != Dtype::Int32
+            || drafts.shape.len() != 2
+            || drafts.shape[0] == 0
+            || drafts.shape[0] > self.request_capacity()
+            || !(1..self.completion_token_capacity).contains(&drafts.shape[1])
+            || drafts.strides != [drafts.shape[1], 1]
+        {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "packed_grammar_drafts requires a contiguous int32[batch, draft_depth] buffer within request and completion bounds",
+            ));
+        }
+        let row_stride = mask
+            .shape
+            .get(1)
+            .and_then(|w| mask.shape.get(2).and_then(|m| w.checked_mul(*m)));
+        if mask.dtype != Dtype::Int32
+            || mask.shape.len() != 3
+            || mask.shape[0] == 0
+            || mask.shape[0] > self.request_capacity()
+            || !(2..=self.completion_token_capacity).contains(&mask.shape[1])
+            || mask.shape[2] == 0
+            || row_stride.is_none_or(|stride| mask.strides != [stride, mask.shape[2], 1])
+        {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "packed_grammar_mask requires a contiguous int32[batch, width, words] buffer within request and completion bounds",
+            ));
+        }
+        Ok(Some(ValidatedPackedGrammar {
+            drafts_batch_capacity: drafts.shape[0],
+            mask_batch_capacity: mask.shape[0],
+            width: mask.shape[1],
+            draft_depth: drafts.shape[1],
+            mask_words: mask.shape[2],
+        }))
+    }
+
+    /// Validates and returns the geometry of declared per-position split verification grammar
+    /// buffers, surfacing pairing, dtype, extent, and stride errors directly.
+    pub fn validate_packed_grammar_layout(&self) -> Result<Option<PackedGrammarLayout>> {
+        Ok(self
+            .validate_packed_grammar_buffers()?
+            .map(ValidatedPackedGrammar::layout))
+    }
+
+    /// Geometry of declared contiguous per-position split verification grammar buffers, if both exist.
+    pub fn packed_grammar_layout(&self) -> Option<PackedGrammarLayout> {
+        self.validate_packed_grammar_layout().ok().flatten()
+    }
+
+    /// Structural collective barrier class of `graph` for data-parallel / expert-parallel coordination.
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn collective_class(&self, graph: &GraphDescriptor) -> CollectiveClass {
+        match graph.kind {
+            GraphKind::Init
+            | GraphKind::Restore
+            | GraphKind::Snapshot
+            | GraphKind::Vision => CollectiveClass::RankLocal,
+            GraphKind::Resume => {
+                if graph.is_narrow() {
+                    CollectiveClass::FullMainOnly
+                } else {
+                    CollectiveClass::RankLocal
+                }
+            }
+            GraphKind::Prefill => {
+                let has_terminal_twin = self.graphs.iter().any(|candidate| {
+                    candidate.kind == GraphKind::TerminalPrefill
+                        && candidate.is_narrow() == graph.is_narrow()
+                        && candidate.batch_capacity == graph.batch_capacity
+                        && candidate.token_capacity == graph.token_capacity
+                        && candidate.packed_token_capacity == graph.packed_token_capacity
+                });
+                if has_terminal_twin {
+                    CollectiveClass::EncoderOnly
+                } else {
+                    CollectiveClass::FullMainOnly
+                }
+            }
+            GraphKind::TerminalPrefill | GraphKind::ScoredPrefill | GraphKind::Decode => {
+                CollectiveClass::FullMainOnly
+            }
+            GraphKind::Mixed => {
+                if graph.token_capacity > 1 {
+                    CollectiveClass::DraftAndMain
+                } else {
+                    CollectiveClass::FullMainOnly
+                }
+            }
+            GraphKind::Speculative => match self.speculative_role(graph) {
+                Some(SpeculativeRole::WidthOne) | Some(SpeculativeRole::SplitVerify) => {
+                    CollectiveClass::FullMainOnly
+                }
+                Some(SpeculativeRole::SplitProposal) => CollectiveClass::DraftOnly,
+                Some(SpeculativeRole::Fused) | None => {
+                    if graph.token_capacity > 1 && graph.draft_tokens > 0 {
+                        CollectiveClass::DraftAndMain
+                    } else {
+                        CollectiveClass::FullMainOnly
+                    }
+                }
+            },
+        }
+    }
+
+    pub fn max_top_logprobs(&self) -> Result<usize> {
+        let output = self
+            .buffers
+            .iter()
+            .find(|b| b.name == "completion_logprobs");
+        let flags = self.buffers.iter().find(|b| b.name == "logprob_requested");
+        let ids = self.buffers.iter().find(|b| b.name == "logprob_token_ids");
+        let counts = self
+            .buffers
+            .iter()
+            .find(|b| b.name == "logprob_token_id_counts");
+        if (ids.is_some() || counts.is_some()) && output.is_some() {
+            if !ids.is_some_and(|b| {
+                b.dtype == Dtype::Int32
+                    && b.shape == [self.request_capacity(), MAX_LOGPROB_TOKEN_IDS]
+            }) || !counts
+                .is_some_and(|b| b.dtype == Dtype::Int32 && b.shape == [self.request_capacity()])
+                || !output.is_some_and(|b| b.shape.last() == Some(&LOGPROB_FIELDS))
+            {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    "generation logprobs require complete logprob_token_ids and logprob_token_id_counts inputs and widened output storage",
+                ));
+            }
+        }
+        match (output, flags) {
+            (None, None) if ids.is_none() && counts.is_none() => Ok(0),
+            (Some(output), Some(flags)) => {
+                let fields = output.shape.last().copied().unwrap_or(0);
+                let expected = [2, self.request_capacity(), self.completion_token_capacity, fields];
+                if fields < LOGPROB_PAIR_FIELDS * 2
+                    || fields
+                        > if ids.is_some() {
+                            LOGPROB_FIELDS
+                        } else {
+                            2 * (1 + MAX_TOP_LOGPROBS)
+                        }
+                    || fields % LOGPROB_PAIR_FIELDS != 0
+                    || output.dtype != Dtype::Int32
+                    || output.shape != expected
+                {
+                    return Err(Error::execution(
+                        ExecutionError::Manifest,
+                        format!(
+                            "completion_logprobs: expected Int32 shape {expected:?} with \
+                             even last extent {}..={LOGPROB_FIELDS}; got {:?} shape {:?}",
+                            LOGPROB_PAIR_FIELDS * 2,
+                            output.dtype,
+                            output.shape,
+                        ),
+                    ));
+                }
+                if flags.dtype != Dtype::Int32 || flags.shape != [self.request_capacity()] {
+                    return Err(Error::execution(
+                        ExecutionError::Manifest,
+                        format!(
+                            "logprob_requested: expected Int32 shape {:?}; got {:?} shape {:?}",
+                            [self.request_capacity()],
+                            flags.dtype,
+                            flags.shape,
+                        ),
+                    ));
+                }
+                Ok((fields / LOGPROB_PAIR_FIELDS - 1).min(MAX_TOP_LOGPROBS))
+            }
+            _ => Err(Error::execution(
+                ExecutionError::Manifest,
+                format!(
+                    "generation logprobs missing buffer {}",
+                    if output.is_none() {
+                        "completion_logprobs"
+                    } else {
+                        "logprob_requested"
+                    }
+                ),
+            )),
+        }
+    }
+
+    pub fn logprob_token_id_capacity(&self) -> usize {
+        self.buffers
+            .iter()
+            .find(|b| b.name == "logprob_token_ids")
+            .map_or(0, |b| b.shape[1])
+    }
+
+    pub fn prompt_logprob_capacity(&self) -> Result<usize> {
+        let targets = self.buffers.iter().find(|b| b.name == "prompt_target_tokens");
+        let output = self.buffers.iter().find(|b| b.name == "prompt_logprobs");
+        let scored = || self.graphs.iter().filter(|g| g.kind == GraphKind::ScoredPrefill);
+        match (targets, output, scored().next().is_none()) {
+            (None, None, true) => Ok(0),
+            (Some(targets), Some(output), false) => {
+                let capacity = targets.shape.first().copied().unwrap_or(0);
+                if capacity == 0 || targets.shape != [capacity] || targets.dtype != Dtype::Int32
+                    || output.shape != [2, capacity, PROMPT_FIELDS] || output.dtype != Dtype::Int32
+                    || scored().any(|g| g.token_capacity > capacity)
+                    || self.max_top_logprobs()? != MAX_TOP_LOGPROBS {
+                    return Err("invalid prompt logprob buffer layout".into());
+                }
+                Ok(capacity)
+            }
+            _ => Err("prompt logprobs require scored graphs, targets, and output storage together".into()),
+        }
+    }
+
+    pub fn buffer(&self, name: &str) -> Result<&BufferDescriptor> {
+        self.buffers
+            .iter()
+            .find(|buffer| buffer.name == name)
+            .ok_or_else(|| {
+                Error::execution(ExecutionError::Manifest, format!("unknown buffer {name:?}"))
+            })
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.completion_token_capacity == 0 || self.completion_token_capacity > u32::MAX as usize {
+            return Err("invalid completion token capacity".into());
+        }
+        if !(1..=REQUEST_LANES).contains(&self.max_active) {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                format!("max_active must be 1 through {REQUEST_LANES}"),
+            ));
+        }
+        let capacity = self.request_capacity();
+        if self.completion_token_capacity.checked_add(COMPLETION_METADATA_FIELDS)
+            .and_then(|n| n.checked_mul(8 * capacity * 2)).is_none() {
+            return Err("invalid completion token capacity".into());
+        }
+        if self.input_frame_bytes == 0
+            || !self.input_frame_bytes.is_multiple_of(8)
+            || self.input_frame_bytes > isize::MAX as usize
+        {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "input_frame_bytes must be a positive, addressable multiple of eight",
+            ));
+        }
+        GraphBundle {
+            context: self.context,
+            device: self.device,
+            graph_execs: self
+                .graphs
+                .iter()
+                .map(|graph| graph.handle)
+                .chain(self.tuning_graphs.iter().map(|graph| graph.handle))
+                .chain(self.persistent_workers.iter().map(|worker| worker.handle))
+                .collect(),
+            buffers: self
+                .buffers
+                .iter()
+                .map(|buffer| BufferSpan {
+                    address: buffer.address,
+                    nbytes: buffer.nbytes,
+                })
+                .collect(),
+        }
+        .validate()?;
+        self.validate_persistent_workers()?;
+        let mut names = HashSet::new();
+        for buffer in &self.buffers {
+            if buffer.name.is_empty() || !names.insert(&buffer.name) {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    "buffer names must be nonempty and unique",
+                ));
+            }
+            if buffer.shape.is_empty()
+                || buffer.shape.contains(&0)
+                || buffer.strides.len() != buffer.shape.len()
+            {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    format!("invalid shape/strides for {}", buffer.name),
+                ));
+            }
+            let mut stride = 1usize;
+            for (extent, actual) in buffer.shape.iter().zip(&buffer.strides).rev() {
+                if *actual != stride {
+                    return Err(Error::execution(
+                        ExecutionError::Manifest,
+                        format!("buffer {} must be contiguous row-major", buffer.name),
+                    ));
+                }
+                stride = stride.checked_mul(*extent).ok_or_else(|| {
+                    Error::execution(ExecutionError::Manifest, "buffer shape overflow")
+                })?;
+            }
+            if stride.checked_mul(buffer.dtype.size()) != Some(buffer.nbytes)
+                || buffer.address % buffer.dtype.size() != 0
+            {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    format!(
+                        "buffer {} byte extent or alignment does not match dtype/shape",
+                        buffer.name
+                    ),
+                ));
+            }
+        }
+        let mut spans: Vec<_> = self
+            .buffers
+            .iter()
+            .map(|buffer| (buffer.address, buffer.address + buffer.nbytes))
+            .collect();
+        spans.sort_unstable();
+        if spans.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "registered device buffer spans overlap",
+            ));
+        }
+        for (name, dtype, shape) in [
+            ("frame_index", Dtype::Int32, vec![1]),
+            ("submission_sequence", Dtype::Int64, vec![1]),
+            (
+                "completion_records",
+                Dtype::Int64,
+                vec![2, self.request_capacity(), self.completion_fields()],
+            ),
+        ] {
+            let buffer = self.buffer(name)?;
+            if buffer.dtype != dtype || buffer.shape != shape {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    format!("invalid required buffer layout: {name}"),
+                ));
+            }
+        }
+        let logprobs = self.max_top_logprobs()? != 0;
+        self.prompt_logprob_capacity()?;
+        if let Some(buffer) = self.buffers.iter().find(|buffer| buffer.name == "completion_speculative_survival") {
+            if buffer.dtype != Dtype::Float32
+                || buffer.shape != [2, self.request_capacity(), self.completion_token_capacity - 1] {
+                return Err("completion_speculative_survival requires two float32 frames of completion_token_capacity minus one prefixes per request slot".into());
+            }
+        }
+        if let Some(buffer) = self.buffers.iter().find(|buffer| buffer.name == "proposal_confidence") {
+            if buffer.dtype != Dtype::Float32 || buffer.shape.len() != 3
+                || buffer.shape[0] != 2 || buffer.shape[1] != self.request_capacity()
+                || !(1..self.completion_token_capacity).contains(&buffer.shape[2]) {
+                return Err("proposal confidence requires [2, request_capacity, draft_capacity] float32 frames indexed by submission row (sized to max_active.next_power_of_two()) and draft depth 1..=completion_token_capacity - 1".into());
+            }
+        }
+        if let Some(buffer) = self.buffers.iter().find(|buffer| buffer.name == "readiness_timestamps") {
+            if buffer.dtype != Dtype::Int64 || buffer.shape.len() != 2 || buffer.shape[0] != 2
+                || buffer.shape[1] == 0 || buffer.shape[1] % 3 != 0
+                || buffer.shape[1] / 3 > super::MAX_READINESS_INTERVALS
+                || buffer.strides != [buffer.shape[1], 1] {
+                return Err("readiness timestamps require two contiguous int64 frames of three timestamps per interval".into());
+            }
+        }
+        let packed_grammar = self.validate_packed_grammar_buffers()?;
+        self.validate_tuning()?;
+        let split_pairs = self.split_pair_keys();
+        if !self.peer_copy_graphs.is_empty() && self.peer_copy_graphs.len() != self.graphs.len() {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "peer_copy_graphs length must match graphs when populated",
+            ));
+        }
+        let mut names = HashSet::new();
+        let mut host_spans = HashMap::<&str, (usize, usize)>::new();
+        for graph in &self.graphs {
+            if graph.kind == GraphKind::Speculative {
+                if graph.packed_token_capacity < graph.batch_capacity
+                    || graph.packed_token_capacity
+                        > graph.batch_capacity.saturating_mul(graph.token_capacity)
+                    || graph.draft_tokens > self.completion_token_capacity - 1
+                    || (graph.token_capacity == 1 && graph.draft_tokens != 0)
+                {
+                    return Err("speculative B/D/W/P geometry is invalid".into());
+                }
+            } else if matches!(graph.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+                && graph.batch_capacity >= 2
+            {
+                if graph.draft_tokens != 0
+                    || !valid_packed_prefill_geometry(
+                        graph.batch_capacity,
+                        graph.token_capacity,
+                        graph.packed_token_capacity,
+                        self.request_capacity(),
+                        None,
+                    )
+                {
+                    return Err("packed prefill B/W/P geometry is invalid".into());
+                }
+            } else if graph.packed_token_capacity != 0 || graph.draft_tokens != 0 {
+                return Err(
+                    "draft depth and target rows require a speculative or packed prefill operation"
+                        .into(),
+                );
+            }
+            if graph.confidence_width > 0 {
+                let confidence = self.buffer("proposal_confidence")?;
+                if graph.kind != GraphKind::Speculative
+                    || graph.confidence_width != graph.draft_tokens
+                    || confidence.dtype != Dtype::Float32
+                    || confidence.shape.len() != 3
+                    || confidence.shape[0] != 2
+                    || confidence.shape[1] != self.request_capacity()
+                    || confidence.shape[2] < graph.confidence_width
+                    || confidence.shape[2] > self.completion_token_capacity - 1 {
+                    return Err("confidence output requires a speculative graph whose confidence_width equals draft_tokens and [2, request_capacity, draft_capacity] float32 submission-row frames covering confidence_width within draft depth 1..=completion_token_capacity - 1".into());
+                }
+            }
+            if graph.name.is_empty() || !names.insert(&graph.name) {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    "graph names must be nonempty and unique",
+                ));
+            }
+            let valid = match graph.kind {
+                GraphKind::Mixed => {
+                    (2..=self.request_capacity()).contains(&graph.batch_capacity)
+                        && (1..=self.completion_token_capacity).contains(&graph.token_capacity)
+                        && graph.prefill_capacity >= 64
+                        && graph.prefill_capacity.is_multiple_of(64)
+                        && graph.packed_tokens() <= i32::MAX as usize
+                        && graph
+                            .prefill_capacity
+                            .checked_add((graph.batch_capacity - 1) * graph.token_capacity)
+                            .is_some()
+                }
+                GraphKind::Speculative => {
+                    (1..=self.request_capacity()).contains(&graph.batch_capacity)
+                        && (1..=self.completion_token_capacity).contains(&graph.token_capacity)
+                }
+                GraphKind::Prefill | GraphKind::TerminalPrefill => {
+                    if graph.batch_capacity == 1 {
+                        [1, 16].contains(&graph.token_capacity)
+                            || (graph.token_capacity >= 64
+                                && graph.token_capacity.is_multiple_of(64))
+                    } else {
+                        // `batch_capacity >= 2` packed prefill geometry was validated above.
+                        graph.batch_capacity >= 2
+                    }
+                }
+                GraphKind::ScoredPrefill => {
+                    graph.batch_capacity == 1
+                        && ([1, 16].contains(&graph.token_capacity)
+                            || (graph.token_capacity >= 64
+                                && graph.token_capacity.is_multiple_of(64)))
+                }
+                GraphKind::Vision => graph.batch_capacity == 1 && graph.token_capacity > 0,
+                _ => {
+                    (1..=self.request_capacity()).contains(&graph.batch_capacity)
+                        && graph.token_capacity == 1
+                }
+            };
+            if !valid || (graph.kind != GraphKind::Mixed && graph.prefill_capacity != 0) {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    format!("unsupported graph capacities: {}", graph.name),
+                ));
+            }
+            let mut bound = HashSet::new();
+            for binding in &graph.input_bindings {
+                if !bound.insert(binding.buffer_name.as_str())
+                    || ["completion_records", "completion_logprobs", "prompt_logprobs", "readiness_timestamps",
+                        "completion_speculative_survival", "packed_grammar_drafts"].contains(&binding.buffer_name.as_str())
+                {
+                    return Err(Error::execution(
+                        ExecutionError::Manifest,
+                        format!("duplicate or output-only input binding in {}", graph.name),
+                    ));
+                }
+                let buffer = self.buffer(&binding.buffer_name)?;
+                let end = binding
+                    .host_offset
+                    .checked_add(binding.nbytes)
+                    .ok_or_else(|| {
+                        Error::execution(ExecutionError::Manifest, "host input span overflow")
+                    })?;
+                if binding.nbytes != buffer.nbytes
+                    || binding.host_offset % buffer.dtype.size() != 0
+                    || end > self.input_frame_bytes
+                {
+                    return Err(Error::execution(
+                        ExecutionError::Manifest,
+                        format!("invalid host input binding: {}", binding.buffer_name),
+                    ));
+                }
+                let span = (binding.host_offset, end);
+                if let Some(previous) = host_spans.insert(&binding.buffer_name, span) {
+                    if previous != span {
+                        return Err(Error::execution(
+                            ExecutionError::Manifest,
+                            "one buffer has different host offsets across graphs",
+                        ));
+                    }
+                }
+            }
+            let graph_role = Self::speculative_role_with_pairs(graph, &split_pairs);
+            let is_split_proposal = graph_role == Some(SpeculativeRole::SplitProposal);
+            if is_split_proposal
+                && let Some(buffers) = packed_grammar
+                && (buffers.drafts_batch_capacity < graph.batch_capacity
+                    || buffers.draft_depth < graph.draft_tokens)
+            {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    format!(
+                        "packed_grammar_drafts buffer does not cover split proposal geometry for {}",
+                        graph.name
+                    ),
+                ));
+            }
+            if bound.contains(PACKED_GRAMMAR_MASK) {
+                if graph_role != Some(SpeculativeRole::SplitVerify) {
+                    return Err(Error::execution(
+                        ExecutionError::Manifest,
+                        format!(
+                            "packed_grammar_mask input binding requires a paired split verification graph: {}",
+                            graph.name
+                        ),
+                    ));
+                }
+                let Some(buffers) = packed_grammar else {
+                    return Err(Error::execution(
+                        ExecutionError::Manifest,
+                        "packed_grammar_mask input binding requires declared packed_grammar_drafts and packed_grammar_mask buffers",
+                    ));
+                };
+                if buffers.mask_batch_capacity < graph.batch_capacity
+                    || buffers.width < graph.token_capacity
+                    || buffers.drafts_batch_capacity < graph.batch_capacity
+                    || buffers.draft_depth < graph.draft_tokens
+                {
+                    return Err(Error::execution(
+                        ExecutionError::Manifest,
+                        format!(
+                            "packed grammar buffers do not cover split verification geometry for {}",
+                            graph.name
+                        ),
+                    ));
+                }
+            }
+            if bound.contains("prompt_target_tokens") != (graph.kind == GraphKind::ScoredPrefill) {
+                return Err("only scored prefill graphs bind prompt targets".into());
+            }
+            if logprobs && graph.kind.samples() && !is_split_proposal {
+                if !bound.contains("logprob_requested") {
+                    return Err(Error::execution(
+                        ExecutionError::Manifest,
+                        "sampling graphs require the generation logprob reporting flag",
+                    ));
+                }
+                if self.logprob_token_id_capacity() != 0
+                    && (!bound.contains("logprob_token_ids")
+                        || !bound.contains("logprob_token_id_counts"))
+                {
+                    return Err(Error::execution(
+                        ExecutionError::Manifest,
+                        "sampling graphs require explicit logprob token ID inputs",
+                    ));
+                }
+            }
+            if !bound.contains("frame_index") || !bound.contains("submission_sequence") {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    format!("graph {} lacks reserved input bindings", graph.name),
+                ));
+            }
+            if graph.kind == GraphKind::Mixed {
+                let row = self.buffer("prefill_row")?;
+                if row.dtype != Dtype::Int32 || row.shape != [1] || !bound.contains("prefill_row") {
+                    return Err(Error::execution(
+                        ExecutionError::Manifest,
+                        "mixed graphs require an int32[1] prefill_row input",
+                    ));
+                }
+            }
+        }
+        let mut spans: Vec<_> = host_spans.values().copied().collect();
+        spans.sort_unstable();
+        if spans.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "different input buffers overlap in host frame",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn split_manifest(drafts_batch: usize, mask_batch: usize) -> ExecutionManifest {
+        let mut value = crate::execution::tests::manifest();
+        value.completion_token_capacity = 8;
+        value.max_active = 8;
+        let req_cap = value.request_capacity();
+        let fields = COMPLETION_METADATA_FIELDS + 8;
+        let completion = value
+            .buffers
+            .iter_mut()
+            .find(|b| b.name == "completion_records")
+            .unwrap();
+        completion.shape = vec![2, req_cap, fields];
+        completion.strides = vec![req_cap * fields, fields, 1];
+        completion.nbytes = 2 * req_cap * fields * 8;
+        value.buffers.push(BufferDescriptor {
+            name: "proposal_confidence".into(),
+            address: 0x4000_0000,
+            nbytes: 2 * req_cap * 7 * 4,
+            dtype: Dtype::Float32,
+            shape: vec![2, req_cap, 7],
+            strides: vec![req_cap * 7, 7, 1],
+        });
+        value.buffers.push(BufferDescriptor {
+            name: PACKED_GRAMMAR_DRAFTS.into(),
+            address: 0x5000_0000,
+            nbytes: drafts_batch * 7 * 4,
+            dtype: Dtype::Int32,
+            shape: vec![drafts_batch, 7],
+            strides: vec![7, 1],
+        });
+        let mask_nbytes = mask_batch * 8 * 2 * 4;
+        value.buffers.push(BufferDescriptor {
+            name: PACKED_GRAMMAR_MASK.into(),
+            address: 0x6000_0000,
+            nbytes: mask_nbytes,
+            dtype: Dtype::Int32,
+            shape: vec![mask_batch, 8, 2],
+            strides: vec![16, 2, 1],
+        });
+        let base_offset = value.input_frame_bytes;
+        value.input_frame_bytes = base_offset + mask_nbytes;
+        let base_inputs = value.graphs[0].input_bindings.clone();
+        let mut handle = 1usize;
+        let mut make = |name: &str, batch: usize, packed: usize, conf: usize, bind_mask: bool| {
+            let mut input_bindings = base_inputs.clone();
+            if bind_mask {
+                input_bindings.push(InputBinding {
+                    buffer_name: PACKED_GRAMMAR_MASK.into(),
+                    host_offset: base_offset,
+                    nbytes: mask_nbytes,
+                });
+            }
+            let h = handle;
+            handle += 1;
+            GraphDescriptor {
+                name: name.into(),
+                kind: GraphKind::Speculative,
+                sampling_mode: SamplingMode::General,
+                handle: h,
+                batch_capacity: batch,
+                token_capacity: 8,
+                packed_token_capacity: packed,
+                prefill_capacity: 0,
+                draft_tokens: 7,
+                confidence_width: conf,
+                estimated_duration_ns: 0,
+                input_bindings,
+                tuned_bindings: vec![],
+            }
+        };
+        value.graphs = vec![
+            make("packed-proposal4x8-drafts7", 4, 4, 7, false),
+            make("packed-verify4x8-drafts7-tokens16", 4, 16, 0, true),
+            make("packed-proposal8x8-drafts7", 8, 8, 7, false),
+            make("packed-verify8x8-drafts7-tokens32", 8, 32, 0, false),
+        ];
+        value
+    }
+
+    #[test]
+    fn packed_grammar_validation_rejects_orphans_tuning_overlap_and_uncouples_batch_extents() {
+        // Independent batch capacities: drafts covers B=8 unmasked proposals while mask covers B=4
+        // mask-binding verifiers.
+        let valid = split_manifest(8, 4);
+        valid.validate().unwrap();
+        assert_eq!(valid.split_proposal_flags(), vec![true, false, true, false]);
+        let buffers = valid.validate_packed_grammar_buffers().unwrap().unwrap();
+        assert_eq!(buffers.drafts_batch_capacity, 8);
+        assert_eq!(buffers.mask_batch_capacity, 4);
+        assert_eq!(
+            valid.validate_packed_grammar_layout().unwrap(),
+            Some(PackedGrammarLayout {
+                batch_capacity: 4,
+                width: 8,
+                draft_depth: 7,
+                mask_words: 2,
+            })
+        );
+
+        // Orphan packed_grammar_drafts without packed_grammar_mask fails closed.
+        let mut drafts_only = split_manifest(8, 4);
+        drafts_only
+            .buffers
+            .retain(|b| b.name != PACKED_GRAMMAR_MASK);
+        drafts_only.graphs.iter_mut().for_each(|g| {
+            g.input_bindings
+                .retain(|b| b.buffer_name != PACKED_GRAMMAR_MASK);
+        });
+        assert!(drafts_only.validate_packed_grammar_layout().is_err());
+        assert!(drafts_only.validate().is_err());
+
+        // Orphan packed_grammar_mask without packed_grammar_drafts fails closed.
+        let mut mask_only = split_manifest(8, 4);
+        mask_only
+            .buffers
+            .retain(|b| b.name != PACKED_GRAMMAR_DRAFTS);
+        mask_only.graphs.iter_mut().for_each(|g| {
+            g.input_bindings
+                .retain(|b| b.buffer_name != PACKED_GRAMMAR_MASK);
+        });
+        assert!(mask_only.validate_packed_grammar_layout().is_err());
+        assert!(mask_only.validate().is_err());
+
+        // SplitProposal exceeding drafts_batch_capacity fails even when unmasked.
+        let bad_prop_batch = split_manifest(4, 4);
+        let err = bad_prop_batch.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("packed_grammar_drafts buffer does not cover split proposal geometry"),
+            "{err}"
+        );
+
+        // Mask-binding SplitVerify exceeding mask_batch_capacity fails even when drafts covers it.
+        let mut bad_mask_batch = split_manifest(8, 4);
+        let mask_binding = bad_mask_batch.graphs[1]
+            .input_bindings
+            .iter()
+            .find(|b| b.buffer_name == PACKED_GRAMMAR_MASK)
+            .unwrap()
+            .clone();
+        bad_mask_batch.graphs[3].input_bindings.push(mask_binding);
+        let err = bad_mask_batch.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("packed grammar buffers do not cover split verification geometry"),
+            "{err}"
+        );
+
+        // Tuning graphs cannot claim packed_grammar_drafts or packed_grammar_mask as outputs.
+        for reserved in [PACKED_GRAMMAR_DRAFTS, PACKED_GRAMMAR_MASK] {
+            let mut tuning_conflict = split_manifest(8, 4);
+            tuning_conflict.buffers.push(BufferDescriptor {
+                name: "tune_status".into(),
+                address: 0x7000_0000,
+                nbytes: 4,
+                dtype: Dtype::Int32,
+                shape: vec![1],
+                strides: vec![1],
+            });
+            tuning_conflict.tuning_graphs.push(TuningGraphDescriptor {
+                name: "tune_bad".into(),
+                handle: 99,
+                outputs: vec![reserved.into()],
+                status_buffer: "tune_status".into(),
+            });
+            let err = tuning_conflict.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("tuning storage cannot overlap request transport storage"),
+                "{reserved}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn split_proposal_skips_logprob_input_binding_requirement() {
+        let mut value = split_manifest(8, 4);
+        let req_cap = value.request_capacity();
+        let token_cap = value.completion_token_capacity;
+        value.buffers.push(BufferDescriptor {
+            name: "completion_logprobs".into(),
+            address: 0x7000_0000,
+            nbytes: 2 * req_cap * token_cap * LOGPROB_FIELDS * 4,
+            dtype: Dtype::Int32,
+            shape: vec![2, req_cap, token_cap, LOGPROB_FIELDS],
+            strides: vec![
+                req_cap * token_cap * LOGPROB_FIELDS,
+                token_cap * LOGPROB_FIELDS,
+                LOGPROB_FIELDS,
+                1,
+            ],
+        });
+        let req_nbytes = req_cap * 4;
+        let ids_nbytes = req_cap * MAX_LOGPROB_TOKEN_IDS * 4;
+        let counts_nbytes = req_cap * 4;
+        value.buffers.push(BufferDescriptor {
+            name: "logprob_requested".into(),
+            address: 0x7100_0000,
+            nbytes: req_nbytes,
+            dtype: Dtype::Int32,
+            shape: vec![req_cap],
+            strides: vec![1],
+        });
+        value.buffers.push(BufferDescriptor {
+            name: "logprob_token_ids".into(),
+            address: 0x7200_0000,
+            nbytes: ids_nbytes,
+            dtype: Dtype::Int32,
+            shape: vec![req_cap, MAX_LOGPROB_TOKEN_IDS],
+            strides: vec![MAX_LOGPROB_TOKEN_IDS, 1],
+        });
+        value.buffers.push(BufferDescriptor {
+            name: "logprob_token_id_counts".into(),
+            address: 0x7300_0000,
+            nbytes: counts_nbytes,
+            dtype: Dtype::Int32,
+            shape: vec![req_cap],
+            strides: vec![1],
+        });
+        let offset_req = value.input_frame_bytes;
+        let offset_ids = offset_req + req_nbytes;
+        let offset_counts = offset_ids + ids_nbytes;
+        value.input_frame_bytes = (offset_counts + counts_nbytes).next_multiple_of(8);
+
+        let logprob_bindings = [
+            InputBinding {
+                buffer_name: "logprob_requested".into(),
+                host_offset: offset_req,
+                nbytes: req_nbytes,
+            },
+            InputBinding {
+                buffer_name: "logprob_token_ids".into(),
+                host_offset: offset_ids,
+                nbytes: ids_nbytes,
+            },
+            InputBinding {
+                buffer_name: "logprob_token_id_counts".into(),
+                host_offset: offset_counts,
+                nbytes: counts_nbytes,
+            },
+        ];
+        // Bind logprob inputs on SplitVerify graphs only; SplitProposal graphs omit them.
+        value.graphs[1].input_bindings.extend(logprob_bindings.clone());
+        value.graphs[3].input_bindings.extend(logprob_bindings);
+        value.validate().unwrap();
+
+        // Omitting logprob inputs on SplitVerify still fails validation.
+        let mut missing_verify_logprob = value.clone();
+        missing_verify_logprob.graphs[1]
+            .input_bindings
+            .retain(|b| b.buffer_name != "logprob_requested");
+        assert!(missing_verify_logprob.validate().is_err());
+    }
+}

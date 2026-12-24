@@ -1,0 +1,2265 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+use super::{inference::ToolChoice, runtime::{Prompt, ReasoningCut}};
+use crate::{
+    AdmissionError, Error, Failure, FrontendError, Result,
+    frontend::{Frontend, images::ImageProcessor},
+    model::{ModelConfig, SamplingParameters, SamplingRange, SamplingRanges},
+};
+use base64::Engine;
+use serde_json::{Map, Value};
+
+pub struct PreparedRequest {
+    pub prompt: Prompt,
+    pub stream: bool,
+    pub output: crate::output::OutputConfig,
+    pub rendered_prompt: String,
+}
+
+pub fn prepare(
+    frontend: &Frontend,
+    processor: Option<&ImageProcessor>,
+    compiler: &crate::grammar::GrammarCompiler,
+    config: &ModelConfig,
+    body: Value,
+) -> Result<PreparedRequest> {
+    prepare_inner(frontend, processor, compiler, config, body).map_err(|error| match error {
+        Error::Admission(_) => error,
+        Error::Frontend(FrontendError::ImageDecode(_)) => {
+            error.admission_context(AdmissionError::Image)
+        }
+        _ => error.admission_context(AdmissionError::Invalid),
+    })
+}
+
+fn prepare_inner(
+    frontend: &Frontend,
+    processor: Option<&ImageProcessor>,
+    compiler: &crate::grammar::GrammarCompiler,
+    config: &ModelConfig,
+    body: Value,
+) -> Result<PreparedRequest> {
+    if body.get("model").and_then(Value::as_str) != Some(config.model_id.as_str()) {
+        return Err("requested model is not loaded".into());
+    }
+    let decoded = super::protocol::decode(super::protocol::Protocol::Chat, body, false)?;
+    let prepared = prepare_inference(
+        frontend,
+        processor,
+        compiler,
+        config,
+        &decoded.request,
+        0,
+        false,
+    )?;
+    Ok(PreparedRequest {
+        prompt: prepared.prompt,
+        output: prepared.output.ok_or("chat requires parsed output")?,
+        stream: decoded.stream,
+        rendered_prompt: prepared.rendered_prompt,
+    })
+}
+
+pub(super) struct PreparedInference {
+    pub prompt: Prompt,
+    pub output: Option<crate::output::OutputConfig>,
+    pub rendered_prompt: String,
+    pub echo: String,
+    pub prefix: Option<crate::frontend::RenderedPrefix>,
+}
+
+pub(super) fn prepare_inference(
+    frontend: &Frontend,
+    processor: Option<&ImageProcessor>,
+    compiler: &crate::grammar::GrammarCompiler,
+    config: &ModelConfig,
+    request: &super::inference::Request,
+    index: usize,
+    count_only: bool,
+) -> Result<PreparedInference> {
+    prepare_inference_cached(
+        frontend, processor, compiler, config, request, index, count_only, None,
+    )
+}
+
+pub(super) fn compile_strict_validators(
+    compiler: &crate::grammar::GrammarCompiler,
+    request: &super::inference::Request,
+) -> Result<std::collections::HashMap<String, crate::grammar::TextGrammar>> {
+    compile_strict_validators_with_raw_policy(compiler, request, false)
+}
+
+pub(super) fn compile_strict_validators_requiring_raw(
+    compiler: &crate::grammar::GrammarCompiler,
+    request: &super::inference::Request,
+) -> Result<std::collections::HashMap<String, crate::grammar::TextGrammar>> {
+    compile_strict_validators_with_raw_policy(compiler, request, true)
+}
+
+fn compile_strict_validators_with_raw_policy(
+    compiler: &crate::grammar::GrammarCompiler,
+    request: &super::inference::Request,
+    require_raw: bool,
+) -> Result<std::collections::HashMap<String, crate::grammar::TextGrammar>> {
+    use std::collections::{HashMap, hash_map::Entry};
+    let mut validators = HashMap::new();
+    for tool in request.tools.iter().filter(|tool| tool.strict) {
+        match validators.entry(tool.native_name()) {
+            Entry::Occupied(e) => {
+                return Err(format!("ambiguous strict tool name {:?}", e.key()).into());
+            }
+            Entry::Vacant(e) => {
+                if require_raw && tool.declared_parameters && tool.raw_parameters.is_none() {
+                    return Err(crate::Error::admission(
+                        crate::AdmissionError::Grammar,
+                        format!(
+                            "strict tool {:?} is missing raw JSON parameters for exact bound validation",
+                            e.key()
+                        ),
+                    ));
+                }
+                let validator = crate::grammar::strict::validate_strict_tool_schema_with_raw(
+                    compiler,
+                    e.key(),
+                    &tool.parameters,
+                    tool.raw_parameters.as_deref(),
+                )?;
+                e.insert(validator);
+            }
+        }
+    }
+    if !validators.is_empty() {
+        for tool in request.tools.iter().filter(|tool| !tool.strict) {
+            let conflict = match &tool.namespace {
+                None => validators.contains_key(&tool.name),
+                Some(_) => validators.contains_key(&tool.native_name()),
+            };
+            if conflict {
+                return Err(format!("ambiguous strict tool name {:?}", tool.native_name()).into());
+            }
+        }
+    }
+    Ok(validators)
+}
+
+pub(super) fn prepare_inference_cached(
+    frontend: &Frontend,
+    processor: Option<&ImageProcessor>,
+    compiler: &crate::grammar::GrammarCompiler,
+    config: &ModelConfig,
+    request: &super::inference::Request,
+    index: usize,
+    count_only: bool,
+    input_store: Option<&flare_selene::input::InputStore>,
+) -> Result<PreparedInference> {
+    compile_strict_validators(compiler, request)?;
+    prepare_validated_inference(frontend, processor, compiler, config, request, index, count_only, input_store)
+}
+
+pub(super) fn prepare_validated_inference(
+    frontend: &Frontend,
+    processor: Option<&ImageProcessor>,
+    compiler: &crate::grammar::GrammarCompiler,
+    config: &ModelConfig,
+    request: &super::inference::Request,
+    index: usize,
+    count_only: bool,
+    input_store: Option<&flare_selene::input::InputStore>,
+) -> Result<PreparedInference> {
+    prepare_validated_inference_with_prefix(
+        frontend,
+        processor,
+        compiler,
+        config,
+        request,
+        index,
+        count_only,
+        input_store,
+        None,
+        false,
+    )
+}
+
+/// Returns the exact set of allowed parameter names when `schema` is an inline
+/// closed-object schema (`additionalProperties: false` without `$ref`, `$dynamicRef`,
+/// `$recursiveRef`, `patternProperties`, combinators, or conditional/dependent schemas
+/// that can declare or allow additional properties outside root `properties`, and with
+/// every declared key within `MAX_KEY_BYTES`).
+///
+/// Open or non-inline schemas return `None` so `DsmlParameterGuard` enforces only
+/// duplicate and empty parameter-key rejection without blocking valid schema-declared keys.
+fn inline_closed_schema_params(schema: &Value) -> Option<Vec<String>> {
+    let obj = schema.as_object()?;
+    if obj.get("additionalProperties").and_then(Value::as_bool) != Some(false) {
+        return None;
+    }
+    const NON_INLINE_SCHEMA_KEYWORDS: [&str; 12] = [
+        "$ref",
+        "$dynamicRef",
+        "$recursiveRef",
+        "allOf",
+        "anyOf",
+        "oneOf",
+        "patternProperties",
+        "dependentSchemas",
+        "dependencies",
+        "if",
+        "then",
+        "else",
+    ];
+    if NON_INLINE_SCHEMA_KEYWORDS
+        .iter()
+        .any(|key| obj.contains_key(*key))
+    {
+        return None;
+    }
+    match obj.get("properties") {
+        Some(Value::Object(props)) => {
+            if props
+                .keys()
+                .any(|k| k.len() > crate::output::dsml::MAX_KEY_BYTES)
+            {
+                return None;
+            }
+            Some(props.keys().cloned().collect())
+        }
+        // Absent `properties` on an explicit `"type": "object"` schema with no
+        // non-inline keywords is a zero-argument closed object schema.
+        None if obj.get("type").and_then(Value::as_str) == Some("object") => Some(Vec::new()),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_validated_inference_with_prefix(
+    frontend: &Frontend,
+    processor: Option<&ImageProcessor>,
+    compiler: &crate::grammar::GrammarCompiler,
+    config: &ModelConfig,
+    request: &super::inference::Request,
+    index: usize,
+    count_only: bool,
+    input_store: Option<&flare_selene::input::InputStore>,
+    previous_prefix: Option<&crate::frontend::RenderedPrefix>,
+    capture_prefix: bool,
+) -> Result<PreparedInference> {
+    use super::inference::{Constraint, RawPrompt};
+    let opts = &request.options;
+    if let Some(top) = opts.prompt_logprobs {
+        if config.parallelism.is_dp_ep() {
+            return Err(crate::Error::admission(
+                crate::AdmissionError::Feature,
+                "prompt logprobs are not supported with data-parallel expert-parallel serving",
+            ));
+        }
+        if !config.contract.graphs.iter().any(|g| g.kind == crate::model::contract::GraphOperation::ScoredPrefill) {
+            return Err("prompt logprobs are not available in this model core; export with --prompt-logprobs".into());
+        }
+        if top > crate::execution::MAX_TOP_LOGPROBS { return Err("prompt_logprobs exceeds 20".into()); }
+    }
+    if let Some(logprobs) = &opts.logprobs {
+        if !logprobs.ids.is_empty() && config.logprob_token_id_capacity == 0 {
+            return Err("logprob_token_ids are not available in this model core; re-export to enable them".into());
+        }
+        if config.max_top_logprobs == 0 {
+            return Err("logprobs are not available in this model core".into());
+        }
+        if logprobs
+            .ids
+            .iter()
+            .any(|id| *id as usize >= config.contract.vocabulary)
+        {
+            return Err("logprob_token_ids contains an ID outside the model vocabulary".into());
+        }
+        if logprobs.top > config.max_top_logprobs {
+            return Err(format!("top_logprobs exceeds this core's maximum of {}", config.max_top_logprobs).into());
+        }
+    }
+    let structured = opts.constraint.is_some();
+    let (normalized, raw, mut options) = template_inputs(frontend, request, index)?;
+    let (mut rendered, echo, prefix) = if let Some(raw) = raw {
+        let (mut token_ids, echo, decoded_text) = match raw {
+            RawPrompt::Text(text) => (frontend.encode(text, true)?, text.clone(), None),
+            RawPrompt::Tokens(ids) => {
+                if ids.is_empty()
+                    || ids
+                        .iter()
+                        .any(|id| *id as usize >= config.contract.vocabulary)
+                {
+                    return Err("token prompt must contain valid vocabulary IDs".into());
+                }
+                let decoded = frontend.decode(ids, false)?;
+                (ids.clone(), decoded.clone(), Some(decoded))
+            }
+        };
+        if token_ids.is_empty() {
+            token_ids.push(
+                frontend
+                    .bos_token_id()
+                    .ok_or("empty prompt requires a BOS token declared by the core")?,
+            );
+        }
+        let text = match decoded_text {
+            Some(text) => text,
+            None => frontend.decode(&token_ids, false)?,
+        };
+        (
+            crate::frontend::RenderedPrompt {
+                message_boundaries: Vec::new(),
+                text,
+                token_ids,
+                image_sources: Vec::new(),
+                image_checkpoint_hints: Vec::new(),
+                ordinary: Vec::new(),
+            },
+            echo,
+            None,
+        )
+    } else if capture_prefix || previous_prefix.is_some() {
+        let (rendered, next_prefix, _) =
+            frontend.render_chat_with_prefix(&normalized, &options, previous_prefix)?;
+        (rendered, String::new(), next_prefix)
+    } else {
+        (frontend.render_chat(&normalized, &options)?, String::new(), None)
+    };
+    let images = describe_images(&rendered.image_sources, processor, input_store)?;
+    let mut output = if raw.is_some() {
+        None
+    } else {
+        Some(crate::model::prepare_output_taking_options(
+            config,
+            frontend,
+            &rendered,
+            &normalized,
+            &mut options,
+            structured,
+            compiler.delimiters(),
+        )?)
+    };
+    let active_tools: Vec<crate::grammar::strict::StrictToolSpec> =
+        if request.tool_choice != ToolChoice::None && request.tools.iter().any(|t| t.strict) {
+            request
+                .tools
+                .iter()
+                .filter(|tool| match &request.tool_choice {
+                    ToolChoice::Named(name) => tool_matches_name(tool, name),
+                    _ => true,
+                })
+                .map(|tool| crate::grammar::strict::StrictToolSpec {
+                    name: tool.native_name(),
+                    strict_schema: tool.strict.then_some(&tool.parameters),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+    let has_active_strict_tool = active_tools.iter().any(|t| t.strict_schema.is_some());
+    if has_active_strict_tool && raw.is_some() {
+        return Err("strict function tools are not supported on raw Completions".into());
+    }
+    let envelope = output
+        .as_ref()
+        .and_then(crate::output::OutputPipeline::grammar_envelope);
+    let grammar = if has_active_strict_tool {
+        use crate::grammar::strict::{AnswerConstraint, ToolGrammarPlan};
+        let answer_constraint = opts.constraint.as_ref().map(|c| match c {
+            Constraint::JsonObject => AnswerConstraint::JsonObject,
+            Constraint::Json(schema) => AnswerConstraint::Json(schema),
+            Constraint::Lark(source) => AnswerConstraint::Lark(source),
+        });
+        let dsml_token = output.as_ref().and_then(|o| {
+            let dsml_name = deepseek_recipe_core::special_tokens::SpecialToken::Dsml.default_str();
+            o.control_tokens
+                .iter()
+                .find(|(_, m)| m == dsml_name)
+                .cloned()
+        });
+        let plan = ToolGrammarPlan {
+            tools: active_tools,
+            syntax: config
+                .contract
+                .frontend
+                .tools
+                .as_ref()
+                .map(|t| (t.kind, t.wrapping_newlines as usize, t.tag_separator.clone())),
+            dsml_token,
+            allow_undeclared: request.tool_choice == ToolChoice::Auto,
+            require_call: matches!(
+                request.tool_choice,
+                ToolChoice::Required | ToolChoice::Named(_)
+            ),
+            single_call: !request.parallel_tool_calls,
+        };
+        Some(compiler.compile_presented_strict_tools(answer_constraint, envelope.as_ref(), &plan, output.as_mut().map(|o| &mut o.content))?)
+    } else {
+        match &opts.constraint {
+            Some(Constraint::JsonObject) => Some(compiler.compile_json_schema_in(
+                &serde_json::json!({"type":"object"}),
+                envelope.as_ref(),
+            )?),
+            Some(Constraint::Json(schema)) => {
+                Some(compiler.compile_json_schema_in(schema, envelope.as_ref())?)
+            }
+            Some(Constraint::Lark(source)) => {
+                Some(compiler.compile_lark_in(source, envelope.as_ref())?)
+            }
+            None => None,
+        }
+    };
+    let crate::model::PreparedInput {
+        tokens,
+        token_expansions,
+        data,
+        conditioning,
+        conditioned_inputs,
+    } = crate::model::prepare_image_inputs_owned(
+        config,
+        frontend,
+        processor,
+        &mut rendered,
+        images,
+    )?;
+    let mut message_boundaries = std::mem::take(&mut rendered.message_boundaries);
+    if !token_expansions.is_empty() {
+        let mut expansions = token_expansions.iter().peekable();
+        let mut additional = 0;
+        for boundary in &mut message_boundaries {
+            let original = *boundary;
+            while let Some((index, count)) = expansions.peek() {
+                if *index >= original {
+                    break;
+                }
+                additional += count;
+                expansions.next();
+            }
+            *boundary += additional;
+        }
+    }
+    if !rendered.image_checkpoint_hints.is_empty() {
+        for &index in &rendered.image_checkpoint_hints {
+            let image = conditioned_inputs
+                .get(index)
+                .ok_or("image checkpoint hint has no prepared image")?;
+            if image.token_span.end < tokens.len() {
+                message_boundaries.push(image.token_span.end);
+            }
+        }
+        message_boundaries.sort_unstable();
+        message_boundaries.dedup();
+    }
+    let mut sampling = sampling_parameters_from_options(
+        &opts.sampling,
+        &config.sampling_defaults,
+        &config.sampling_ranges,
+    )?;
+    sampling.seed = sampling.seed.wrapping_add(index as u64);
+    let core_parameters = config
+        .contract
+        .resolve_core_parameters(&opts.core_parameters)?;
+    super::stops::TokenStops::validate(&opts.token_stops, config.contract.vocabulary)?;
+    let stop_sequences = opts.token_stops.clone();
+    let stop_strings = opts.stops.clone();
+    super::stops::validate_strings(&stop_strings, !stop_sequences.is_empty())?;
+    if grammar.is_some() && !stop_sequences.is_empty() {
+        return Err("structured output cannot be combined with custom token stops".into());
+    }
+    if grammar.is_some()
+        && requests_continuation(
+            options
+                .get("continue_final_message")
+                .or_else(|| frontend.template_default("continue_final_message")),
+        )
+    {
+        return Err("structured output cannot continue an existing assistant message".into());
+    }
+    let mut max_new_tokens = if count_only || (raw.is_some() && opts.output_limit == Some(0)) {
+        if tokens.len() > config.limits.max_sequence_tokens {
+            return Err(Error::admission(
+                AdmissionError::Context,
+                "prompt exceeds model context",
+            ));
+        }
+        0
+    } else {
+        output_limit_from_opt(
+            opts.output_limit,
+            config.max_new_tokens,
+            tokens.len(),
+            config.limits.max_sequence_tokens,
+        )?
+    };
+    let reasoning_cut = if let Some(budget) = opts.thinking_budget {
+        let unsupported = "thinking_token_budget is not supported by this model's reasoning format";
+        let output = output.as_ref().ok_or(unsupported)?;
+        let close = if output.content.start == crate::output::tagged::OutputStart::Content {
+            None
+        } else {
+            let close = thinking_budget_close(frontend, config, output.content.start)?;
+            if close.is_none() && matches!(budget, super::inference::ThinkingBudget::Required(_)) {
+                return Err(unsupported.into());
+            }
+            close
+        };
+        if let Some(close) = close {
+            (budget.tokens() < u64::from(max_new_tokens)).then(|| {
+                let budget = budget.tokens() as u32;
+                let after = max_new_tokens - budget;
+                let mut tokens = vec![close];
+                if grammar.is_none() {
+                    let tail = output.reasoning_close_tail();
+                    if !tail.is_empty() && tokens.len() + tail.len() < after as usize {
+                        tokens.extend(tail);
+                    }
+                }
+                max_new_tokens = budget;
+                ReasoningCut {
+                    close: tokens,
+                    after,
+                    output: Some(output.clone()),
+                }
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let ignore_eos = opts.ignore_eos;
+    if ignore_eos && grammar.is_some() {
+        return Err("structured output cannot ignore end-of-sequence tokens".into());
+    }
+    let grammar_reasoning = grammar
+        .is_some()
+        .then(|| {
+            output
+                .as_ref()
+                .filter(|out| {
+                    out.content.start == crate::output::tagged::OutputStart::Reasoning
+                        || envelope.as_ref().is_some_and(|env| {
+                            env.recipient.is_some()
+                                && matches!(
+                                    out.content.start,
+                                    crate::output::tagged::OutputStart::RecipientHeader
+                                        | crate::output::tagged::OutputStart::RecipientFrame
+                                )
+                        })
+                })
+                .cloned()
+        })
+        .flatten();
+    let tml_guard = if grammar.is_none() && raw.is_none() {
+        output
+            .as_ref()
+            .filter(|out| {
+                out.syntax
+                    .tools
+                    .as_ref()
+                    .is_some_and(|t| t.kind == crate::model::contract::ToolParserKind::TmlJson)
+            })
+            .and_then(|out| {
+                let allow_tools =
+                    !request.tools.is_empty() && request.tool_choice != ToolChoice::None;
+                let allow_thinking = crate::frontend::tml::thinking_enabled(frontend, &options);
+                let eos_ids: &[u32] = if ignore_eos { &[] } else { &config.eos_token_ids };
+                crate::output::tml::TmlFrameGuard::new(
+                    out.content.start,
+                    &out.control_tokens,
+                    eos_ids,
+                    config.contract.vocabulary,
+                    allow_tools,
+                    allow_thinking,
+                )
+            })
+    } else {
+        None
+    };
+    let dsml_guard = if grammar.is_none() && raw.is_none() {
+        output
+            .as_ref()
+            .filter(|out| {
+                out.syntax
+                    .tools
+                    .as_ref()
+                    .is_some_and(|t| t.kind == crate::model::contract::ToolParserKind::Dsml)
+                    && !request.tools.is_empty()
+                    && request.tool_choice != ToolChoice::None
+                    && out
+                        .control_tokens
+                        .iter()
+                        .any(|(_, text)| text == crate::output::dsml::CONTROL_MARKERS[1])
+            })
+            .and_then(|out| {
+                // `DsmlParameterGuard` enforces declared parameter names only for inline
+                // closed-object schemas (`additionalProperties: false` without `$ref`,
+                // combinators, `patternProperties`, or conditional/dependent schemas);
+                // skip per-property allocations for open or non-inline schemas.
+                let mut declared_params = std::collections::HashMap::new();
+                let mut closed_schema_tools = std::collections::HashSet::new();
+                for tool in &request.tools {
+                    if let Some(params) = inline_closed_schema_params(&tool.parameters) {
+                        let native_name = tool.native_name();
+                        declared_params.insert(native_name.clone(), params);
+                        closed_schema_tools.insert(native_name);
+                    }
+                }
+                let spaced = out
+                    .syntax
+                    .tools
+                    .as_ref()
+                    .is_some_and(|t| t.tag_separator == " ");
+                crate::output::dsml::DsmlParameterGuard::new(
+                    compiler.tok_env(),
+                    config.contract.vocabulary,
+                    declared_params,
+                    closed_schema_tools,
+                    out.content.start,
+                    &out.control_tokens,
+                    spaced,
+                )
+            })
+    } else {
+        None
+    };
+    let preserve_message_anchor = output
+        .as_ref()
+        .is_some_and(|o| o.content.start == crate::output::tagged::OutputStart::Reasoning);
+    Ok(PreparedInference {
+        prompt: Prompt {
+            tokens,
+            message_boundaries,
+            data,
+            conditioned_inputs,
+            conditioning,
+            sampling,
+            core_parameters,
+            max_new_tokens,
+            reasoning_cut,
+            stop_sequences,
+            stop_strings,
+            grammar,
+            grammar_reasoning,
+            tml_guard,
+            dsml_guard,
+            ignore_eos,
+            logprobs: opts.logprobs.is_some(),
+            logprob_token_ids: opts
+                .logprobs
+                .as_ref()
+                .map_or_else(Vec::new, |options| options.ids.clone()),
+            prompt_logprobs: opts.prompt_logprobs.is_some(),
+            preserve_message_anchor,
+        },
+        output,
+        rendered_prompt: rendered.text,
+        echo,
+        prefix,
+    })
+}
+
+/// Lowers a request into the normalized messages and options its prompt encoder
+/// renders, or selects its raw prompt.
+pub(super) fn template_inputs<'a>(
+    frontend: &Frontend,
+    request: &'a super::inference::Request,
+    index: usize,
+) -> Result<(Vec<Value>, Option<&'a super::inference::RawPrompt>, serde_json::Map<String, Value>)> {
+    use super::inference::{Constraint, Input, ToolChoice};
+    let opts = &request.options;
+    // Encoders without their own tool-choice and response-format syntax receive
+    // shared instruction messages.
+    let shared_lowering = !frontend.prompt_encoder().renders_tool_choice();
+    let (mut normalized, raw) = match &request.input {
+        Input::Conversation(messages) => (
+            super::inference::template_messages(
+                messages,
+                if shared_lowering {
+                    request.tool_choice.clone()
+                } else {
+                    ToolChoice::Auto
+                },
+                &request.checkpoint_hints,
+                !frontend.prompt_encoder().renders_tool_errors(),
+            )?,
+            None,
+        ),
+        Input::Raw(prompts) => (vec![], Some(&prompts[index / request.choices])),
+    };
+    frontend.normalize_inline_system_messages(&mut normalized)?;
+    if raw.is_none() {
+        let schema = match &opts.constraint {
+            Some(Constraint::Json(schema)) => Some(schema.clone()),
+            Some(Constraint::JsonObject) if shared_lowering => {
+                Some(serde_json::json!({"type":"object"}))
+            }
+            _ => None,
+        };
+        if let Some(schema) = schema {
+            super::inference::append_system_instruction(
+                &mut normalized,
+                &format!(
+                    "Return the final answer as a JSON value matching this schema. Do not wrap it in Markdown fences or add text outside the JSON value. Tool calls may precede the final answer.\nJSON schema:\n{schema}"
+                ),
+            )?;
+        }
+    }
+    let mut options = opts.template.clone();
+    if !shared_lowering && matches!(opts.constraint, Some(Constraint::JsonObject)) {
+        options.insert("response_format".into(), "json_object".into());
+    }
+    let tool_choice = match request.tool_choice {
+        ToolChoice::Auto => None,
+        ToolChoice::None => Some("none"),
+        ToolChoice::Required => Some("required"),
+        ToolChoice::Named(_) => Some("auto"),
+    };
+    if let Some(choice) = tool_choice {
+        options.insert("tool_choice".into(), choice.into());
+    }
+    if !options.contains_key("reasoning_effort") {
+        if let Some(effort) = opts.effort {
+            use super::inference::Effort;
+            let candidates: &[&str] = match effort {
+                Effort::Minimal => &["minimal", "low"],
+                Effort::Low => &["low"],
+                Effort::Medium => &["medium", "high"],
+                Effort::High => &["high", "medium"],
+                Effort::Max => &["max", "xhigh", "high", "medium"],
+            };
+            options.insert(
+                "reasoning_effort".into(),
+                frontend.resolve_effort(candidates)?.into(),
+            );
+        }
+    }
+
+    if request.tool_choice == ToolChoice::None {
+        options.insert("tools".into(), Value::Array(vec![]));
+    } else if !request.tools.is_empty() {
+        let omit_undeclared_params =
+            frontend.prompt_encoder() == crate::frontend::PromptEncoder::TmlV0;
+        let mut tools = Vec::with_capacity(if matches!(request.tool_choice, ToolChoice::Named(_)) {
+            1
+        } else {
+            request.tools.len()
+        });
+        for tool in &request.tools {
+            if let ToolChoice::Named(name) = &request.tool_choice
+                && !tool_matches_name(tool, name)
+            {
+                continue;
+            }
+            let description = match (
+                tool.namespace_description
+                    .as_deref()
+                    .filter(|s| !s.is_empty()),
+                &tool.grammar,
+            ) {
+                (Some(prefix), Some(grammar)) => format!(
+                    "{prefix}\n{}\nPut the complete tool input in the input string. It must match this {} grammar exactly:\n{}",
+                    tool.description, grammar.syntax, grammar.source
+                ),
+                (Some(prefix), None) => format!("{prefix}\n{}", tool.description),
+                (None, Some(grammar)) => format!(
+                    "{}\nPut the complete tool input in the input string. It must match this {} grammar exactly:\n{}",
+                    tool.description, grammar.syntax, grammar.source
+                ),
+                (None, None) => tool.description.clone(),
+            };
+            let mut function = Map::new();
+            function.insert("name".into(), Value::String(tool.native_name()));
+            function.insert("description".into(), Value::String(description));
+            // TMLv0 distinguishes absent parameters from an empty object schema.
+            if tool.declared_parameters || !omit_undeclared_params {
+                function.insert("parameters".into(), tool.parameters.clone());
+            }
+            let mut entry = Map::new();
+            entry.insert("type".into(), Value::String("function".into()));
+            entry.insert("function".into(), Value::Object(function));
+            tools.push(Value::Object(entry));
+        }
+        options.insert("tools".into(), Value::Array(tools));
+    }
+    if !options.contains_key("add_generation_prompt")
+        && requests_continuation(options.get("continue_final_message"))
+    {
+        options.insert("add_generation_prompt".into(), Value::Bool(false));
+    }
+    Ok((normalized, raw, options))
+}
+
+pub(super) fn thinking_budget_close(
+    frontend: &Frontend,
+    config: &ModelConfig,
+    start: crate::output::tagged::OutputStart,
+) -> Result<Option<u32>> {
+    use crate::model::contract::ReasoningParserKind;
+    use crate::output::tagged::OutputStart;
+    let Some(syntax) = &config.contract.frontend.reasoning else {
+        return Ok(None);
+    };
+    let supported_start = matches!(start, OutputStart::Reasoning | OutputStart::Content)
+        || (matches!(start, OutputStart::RecipientFrame | OutputStart::RecipientHeader)
+            && syntax.kind == ReasoningParserKind::ContentHeaders);
+    if !supported_start {
+        return Ok(None);
+    }
+    let close = frontend.encode(&syntax.close, false)?;
+    Ok(match close.as_slice() {
+        [close] => Some(*close),
+        _ => None,
+    })
+}
+
+#[inline]
+fn tool_matches_name(tool: &super::inference::Tool, name: &str) -> bool {
+    match &tool.namespace {
+        Some(ns) => name
+            .strip_prefix(ns.as_str())
+            .and_then(|rest| rest.strip_prefix("__"))
+            == Some(tool.name.as_str()),
+        None => tool.name == name,
+    }
+}
+
+fn output_limit_from_opt(
+    requested: Option<u64>,
+    configured: u32,
+    prompt: usize,
+    context: usize,
+) -> Result<u32> {
+    let remaining = context.saturating_sub(prompt);
+    let limit = match requested {
+        Some(value) => value,
+        None => (configured as usize).min(remaining) as u64,
+    };
+    let max_new_tokens = u32::try_from(limit).map_err(|error| {
+        Error::Admission(AdmissionError::Invalid(Failure::caused_by(
+            "output limit exceeds uint32",
+            error,
+        )))
+    })?;
+    if max_new_tokens == 0 || max_new_tokens > i32::MAX as u32 {
+        return Err("output limit must be between 1 and 2147483647 tokens".into());
+    }
+    if prompt
+        .checked_add(max_new_tokens as usize)
+        .is_none_or(|count| count > context)
+    {
+        return Err(Error::admission(
+            AdmissionError::Context,
+            format!(
+                "prompt of {prompt} tokens plus an output limit of {max_new_tokens} tokens exceeds this server's context of {context} tokens"
+            ),
+        ));
+    }
+    Ok(max_new_tokens)
+}
+
+#[cfg(test)]
+fn output_limit(
+    object: &Map<String, Value>,
+    configured: u32,
+    prompt: usize,
+    context: usize,
+) -> Result<u32> {
+    let requested = object
+        .get("max_completion_tokens")
+        .filter(|v| !v.is_null())
+        .or_else(|| object.get("max_tokens").filter(|v| !v.is_null()))
+        .map(|value| {
+            value
+                .as_u64()
+                .ok_or_else(|| Error::from("output limit must be a nonnegative integer"))
+        })
+        .transpose()?;
+    output_limit_from_opt(requested, configured, prompt, context)
+}
+
+fn requests_continuation(value: Option<&Value>) -> bool {
+    value.is_some_and(|value| {
+        value == &Value::Bool(true) || value.as_str().is_some_and(|field| !field.is_empty())
+    })
+}
+
+fn clamp_sampling_number(
+    value: Option<f64>,
+    name: &str,
+    default: f32,
+    range: Option<SamplingRange<f32>>,
+) -> Result<f32> {
+    let range = range.unwrap_or_else(|| SamplingRange::fixed(default));
+    match value {
+        Some(v) if v.is_finite() => {
+            Ok(v.clamp(f64::from(range.min), f64::from(range.max)) as f32)
+        }
+        Some(_) => Err(Error::admission(
+            AdmissionError::Invalid,
+            format!("{name} must be a finite number"),
+        )),
+        None => Ok(default),
+    }
+}
+
+fn clamp_top_k(
+    value: Option<&serde_json::Number>,
+    default: i32,
+    range: Option<SamplingRange<i32>>,
+) -> Result<i32> {
+    let top_k = range.unwrap_or_else(|| SamplingRange::fixed(default));
+    match value {
+        Some(num) => num
+            .as_i64()
+            .map(i128::from)
+            .or_else(|| num.as_u64().map(i128::from))
+            .map(|v| v.clamp(i128::from(top_k.min), i128::from(top_k.max)) as i32)
+            .ok_or_else(|| "top_k must be an integer".into()),
+        None => Ok(default),
+    }
+}
+
+pub(super) fn sampling_parameters_from_options(
+    options: &super::inference::Sampling,
+    defaults: &SamplingParameters,
+    ranges: &SamplingRanges,
+) -> Result<SamplingParameters> {
+    ranges.validate(defaults)?;
+    let sampling = SamplingParameters {
+        seed: options.seed.unwrap_or(defaults.seed),
+        temperature: clamp_sampling_number(
+            options.temperature,
+            "temperature",
+            defaults.temperature,
+            ranges.temperature,
+        )?,
+        top_p: clamp_sampling_number(
+            options.top_p,
+            "top_p",
+            defaults.top_p,
+            ranges.top_p,
+        )?,
+        min_p: clamp_sampling_number(
+            options.min_p,
+            "min_p",
+            defaults.min_p,
+            ranges.min_p,
+        )?,
+        repetition_penalty: clamp_sampling_number(
+            options.repetition_penalty,
+            "repetition_penalty",
+            defaults.repetition_penalty,
+            ranges.repetition_penalty,
+        )?,
+        presence_penalty: clamp_sampling_number(
+            options.presence_penalty,
+            "presence_penalty",
+            defaults.presence_penalty,
+            ranges.presence_penalty,
+        )?,
+        frequency_penalty: clamp_sampling_number(
+            options.frequency_penalty,
+            "frequency_penalty",
+            defaults.frequency_penalty,
+            ranges.frequency_penalty,
+        )?,
+        top_k: clamp_top_k(options.top_k.as_ref(), defaults.top_k, ranges.top_k)?,
+    };
+    sampling.validate()?;
+    Ok(sampling)
+}
+
+#[cfg(test)]
+pub(super) fn sampling_parameters(
+    object: &Map<String, Value>,
+    defaults: &SamplingParameters,
+    ranges: &SamplingRanges,
+) -> Result<SamplingParameters> {
+    ranges.validate(defaults)?;
+    let sampling = SamplingParameters {
+        seed: integer(object, "seed", defaults.seed)?,
+        temperature: sampling_number(
+            object,
+            "temperature",
+            defaults.temperature,
+            ranges.temperature,
+        )?,
+        top_p: sampling_number(object, "top_p", defaults.top_p, ranges.top_p)?,
+        min_p: sampling_number(object, "min_p", defaults.min_p, ranges.min_p)?,
+        repetition_penalty: sampling_number(
+            object,
+            "repetition_penalty",
+            defaults.repetition_penalty,
+            ranges.repetition_penalty,
+        )?,
+        presence_penalty: sampling_number(
+            object,
+            "presence_penalty",
+            defaults.presence_penalty,
+            ranges.presence_penalty,
+        )?,
+        frequency_penalty: sampling_number(
+            object,
+            "frequency_penalty",
+            defaults.frequency_penalty,
+            ranges.frequency_penalty,
+        )?,
+        top_k: match object.get("top_k").filter(|value| !value.is_null()) {
+            Some(Value::Number(num)) => clamp_top_k(Some(num), defaults.top_k, ranges.top_k)?,
+            Some(_) => return Err("top_k must be an integer".into()),
+            None => defaults.top_k,
+        },
+    };
+    sampling.validate()?;
+    Ok(sampling)
+}
+
+#[cfg(test)]
+fn sampling_number(
+    object: &Map<String, Value>,
+    name: &str,
+    default: f32,
+    range: Option<SamplingRange<f32>>,
+) -> Result<f32> {
+    let val = match object.get(name).filter(|value| !value.is_null()) {
+        Some(value) => Some(value.as_f64().ok_or_else(|| {
+            Error::admission(
+                AdmissionError::Invalid,
+                format!("{name} must be a finite number"),
+            )
+        })?),
+        None => None,
+    };
+    clamp_sampling_number(val, name, default, range)
+}
+
+#[cfg(test)]
+fn integer(object: &Map<String, Value>, name: &str, default: u64) -> Result<u64> {
+    object
+        .get(name)
+        .map(|v| {
+            v.as_u64().ok_or_else(|| {
+                Error::admission(
+                    AdmissionError::Invalid,
+                    format!("{name} must be a nonnegative integer"),
+                )
+            })
+        })
+        .unwrap_or(Ok(default))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn png_data_url(width: u32, height: u32) -> String {
+        let mut info = png::Info::with_size(width, height);
+        info.color_type = png::ColorType::Rgb;
+        info.bit_depth = png::BitDepth::Eight;
+        let mut bytes = vec![];
+        {
+            let encoder = png::Encoder::with_info(&mut bytes, info).unwrap();
+            let mut writer = encoder.write_header().unwrap();
+            writer
+                .write_image_data(&vec![255; width as usize * height as usize * 3])
+                .unwrap();
+        }
+        format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        )
+    }
+
+    #[test]
+    fn ignored_strict_tools_still_require_compiler_admissible_schemas() {
+        use crate::server::inference::{Input, Options, Request, Tool};
+
+        let compiler = crate::grammar::GrammarCompiler::new(
+            &crate::grammar::tests::byte_tokenizer(),
+            320,
+            &[256, 257],
+            &[],
+        )
+        .unwrap();
+        let tool = |name: &str, parameters: Value| Tool {
+            name: name.into(),
+            namespace: None,
+            namespace_description: None,
+            description: String::new(),
+            parameters,
+            raw_parameters: None,
+            declared_parameters: true,
+            strict: true,
+            custom: false,
+            grammar: None,
+        };
+        let selected = tool(
+            "selected",
+            serde_json::json!({
+                "type": "object",
+                "additionalProperties": false
+            }),
+        );
+        let invalid = tool(
+            "ignored",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "n": {"type": "integer", "minimum": 5, "maximum": 1}
+                },
+                "required": ["n"],
+                "additionalProperties": false
+            }),
+        );
+
+        for tool_choice in [
+            ToolChoice::None,
+            ToolChoice::Named("selected".into()),
+        ] {
+            let mut request = Request {
+                input: Input::Conversation(Vec::new()),
+                checkpoint_hints: Vec::new(),
+                options: Options::default(),
+                tools: vec![selected.clone()],
+                tool_choice,
+                parallel_tool_calls: true,
+                choices: 1,
+            };
+            assert!(compile_strict_validators(&compiler, &request).is_ok());
+            request.tools.push(invalid.clone());
+            assert!(compile_strict_validators(&compiler, &request).is_err());
+            request.tools = vec![selected.clone(), selected.clone()];
+            assert!(compile_strict_validators(&compiler, &request).err().unwrap().to_string().contains("ambiguous strict tool name"));
+            for reverse in [false, true] {
+                let loose = Tool { strict: false, ..selected.clone() };
+                request.tools = vec![loose, selected.clone()];
+                if reverse { request.tools.reverse(); }
+                assert!(compile_strict_validators(&compiler, &request).err().unwrap().to_string().contains("ambiguous strict tool name"));
+            }
+        }
+    }
+
+    #[test]
+    fn image_history_can_exceed_feature_storage_but_remains_context_bounded() {
+        use crate::frontend::images::{ImageLimits, ImageSettings};
+        let initial = ImageProcessor::load(ImageSettings::Deepseek4 {}, ImageLimits::default()).unwrap();
+        let geometry = initial.geometry(1075, 1521).unwrap();
+        let vision = crate::model::VisionCapabilities { feature_slots: 1, max_images: 1,
+            features_per_request: geometry.tokens, patches_per_feature: 9,
+            patch_capacities: vec![geometry.patches] };
+        let context = 2 * geometry.tokens + 64;
+        let limits = crate::server::config::image_limits(&vision, context).unwrap();
+        let processor = ImageProcessor::load(ImageSettings::Deepseek4 {}, limits).unwrap();
+        let url = png_data_url(1075, 1521);
+        let images = describe_images(&[url.clone(), url.clone()], Some(&processor), None).unwrap();
+        assert_eq!(images.len(), 2);
+        assert!(images.iter().map(|image| image.description.geometry.tokens).sum::<usize>()
+            > vision.features_per_request);
+        assert_eq!(processor.preparation_counts().prepared_images, 0);
+        let error = describe_images(&[url.clone(), url.clone(), url.clone()], Some(&processor), None).unwrap_err();
+        assert!(error.to_string().contains(&format!("max_image_tokens_per_prompt is {context}")));
+        let constrained = ImageProcessor::load(ImageSettings::Deepseek4 {}, ImageLimits {
+            max_patches_per_image: geometry.patches - 9, ..limits
+        }).unwrap();
+        assert!(describe_images(&[url], Some(&constrained), None).unwrap_err().to_string()
+            .contains("max_image_tokens_per_image"));
+    }
+
+    #[test]
+    fn image_budget_rejections_report_the_whole_request_in_tokens_and_name_the_overrun() {
+        use crate::frontend::images::{ImageLimits, ImageProcessor, ImageSettings};
+        // DeepSeek merges nine 14-px patches into one image token.
+        let page = ImageProcessor::load(ImageSettings::Deepseek4 {}, ImageLimits::default())
+            .unwrap()
+            .geometry(1075, 1521)
+            .unwrap();
+        let small = ImageProcessor::load(ImageSettings::Deepseek4 {}, ImageLimits::default())
+            .unwrap()
+            .geometry(200, 200)
+            .unwrap();
+        assert_eq!(page.patches, page.tokens * 9);
+        let budget = 4 * page.tokens;
+        let processor = ImageProcessor::load(
+            ImageSettings::Deepseek4 {},
+            ImageLimits {
+                max_total_patches: budget * 9,
+                max_patches_per_image: page.patches,
+                patches_per_feature: 9,
+                ..ImageLimits::default()
+            },
+        )
+        .unwrap();
+        let four = vec![png_data_url(1075, 1521); 4];
+        assert_eq!(describe_images(&four, Some(&processor), None).unwrap().len(), 4);
+
+        // Five pages: the fifth crosses the budget; the total covers all five.
+        let five = vec![png_data_url(1075, 1521); 5];
+        let error = describe_images(&five, Some(&processor), None).map(|images| images.len()).unwrap_err();
+        assert!(matches!(error, Error::Admission(AdmissionError::Image(_))));
+        let message = error.to_string();
+        assert!(
+            message.contains(&format!(
+                "request needs {} image tokens ({} patches); max_image_tokens_per_prompt is {budget} ({} patches)",
+                5 * page.tokens,
+                5 * page.patches,
+                budget * 9
+            )),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!("image 5 of 5 (1075x1521 px, {} tokens) crosses the budget", page.tokens)),
+            "{message}"
+        );
+
+        // The total is the request's, whatever the image order; only the named image moves.
+        let crossing = |costs: &[usize]| {
+            let mut sum = 0;
+            costs.iter().position(|cost| { sum += cost; sum > budget }).unwrap() + 1
+        };
+        let mut mixed = vec![png_data_url(200, 200); 10];
+        mixed.extend(five.iter().cloned());
+        let mut costs = vec![small.tokens; 10];
+        costs.extend([page.tokens; 5]);
+        let total = 10 * small.patches + 5 * page.patches;
+        let forward = describe_images(&mixed, Some(&processor), None).map(|images| images.len()).unwrap_err().to_string();
+        let forward_crossing = crossing(&costs);
+        mixed.reverse();
+        costs.reverse();
+        let reverse = describe_images(&mixed, Some(&processor), None).map(|images| images.len()).unwrap_err().to_string();
+        let reverse_crossing = crossing(&costs);
+        assert_ne!(forward_crossing, reverse_crossing);
+        for message in [&forward, &reverse] {
+            assert!(
+                message.contains(&format!("request needs {} image tokens ({total} patches)", processor.limits().tokens(total))),
+                "{message}"
+            );
+        }
+        assert!(forward.contains(&format!("image {forward_crossing} of 15 (1075x1521 px")), "{forward}");
+        assert!(reverse.contains(&format!("image {reverse_crossing} of 15 (1075x1521 px")), "{reverse}");
+
+        // Single-image limits name the observed size and the limit in effect: a square image
+        // normalizes to more tokens than one page, which is this processor's per-image cap.
+        let oversized = describe_images(&[png_data_url(2000, 2000)], Some(&processor), None)
+            .map(|_| ())
+            .unwrap_err()
+            .to_string();
+        assert!(oversized.contains("max_image_tokens_per_image is"), "{oversized}");
+        let processor = ImageProcessor::load(
+            ImageSettings::Deepseek4 {},
+            ImageLimits { max_input_pixels: 1000, ..ImageLimits::default() },
+        )
+        .unwrap();
+        let pixels = describe_images(&[png_data_url(40, 40)], Some(&processor), None)
+            .map(|_| ())
+            .unwrap_err()
+            .to_string();
+        assert!(pixels.contains("image is 40x40 px; max_image_pixels is 1000"), "{pixels}");
+    }
+    #[test]
+    fn gif_data_url_is_decoded_and_described() {
+        use crate::frontend::images::{ImageLimits, ImageSettings};
+        let encoded = include_bytes!("../../../tests/frontend/gif-inputs/frame-offset.gif");
+        let url = format!(
+            "data:image/gif;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(encoded)
+        );
+        let processor = ImageProcessor::load(ImageSettings::Moonvit {}, ImageLimits::default()).unwrap();
+        let images = describe_images(&[url], Some(&processor), None).unwrap();
+        assert_eq!(images.len(), 1);
+        assert_eq!((images[0].description.width, images[0].description.height), (20, 12));
+        let error = describe_images(&["data:image/gif;base64,AA==".into()], Some(&processor), None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("invalid GIF"), "{error}");
+    }
+
+    #[test]
+    fn source_cache_coalesces_decoding_and_preserves_media_validation() {
+        use crate::frontend::images::{ImageLimits, ImageSettings};
+        use flare_selene::input::{DiskBudget, InputStore};
+        use std::sync::{Arc, Barrier};
+
+        let processor = ImageProcessor::load(ImageSettings::Deepseek4 {}, ImageLimits::default()).unwrap();
+        let store = InputStore::start(2 << 20, None, DiskBudget::new(0, 0)).unwrap();
+        let source = png_data_url(200, 200);
+        let barrier = Arc::new(Barrier::new(4));
+        std::thread::scope(|scope| {
+            let handles = (0..4).map(|_| {
+                let barrier = barrier.clone();
+                let processor = &processor;
+                let store = &store;
+                let source = &source;
+                scope.spawn(move || {
+                    barrier.wait();
+                    describe_images(std::slice::from_ref(source), Some(processor), Some(store))
+                        .unwrap()[0].description.clone()
+                })
+            }).collect::<Vec<_>>();
+            let descriptions = handles.into_iter().map(|handle| handle.join().unwrap()).collect::<Vec<_>>();
+            assert!(descriptions.windows(2).all(|pair| pair[0] == pair[1]));
+        });
+        assert_eq!(processor.preparation_counts().decoded_images, 1);
+        assert_eq!(processor.preparation_counts().prepared_images, 0);
+        let invalid = source.replacen("image/png", "image/jpeg", 1);
+        assert!(describe_images(&[invalid], Some(&processor), Some(&store)).is_err());
+
+        let restricted = ImageProcessor::load(
+            ImageSettings::Deepseek4 {},
+            ImageLimits { max_input_pixels: 1000, ..ImageLimits::default() },
+        ).unwrap();
+        let error = describe_images(&[source], Some(&restricted), Some(&store)).unwrap_err();
+        assert!(error.to_string().contains("max_image_pixels is 1000"), "{error}");
+    }
+
+    #[test]
+    fn omitted_output_limit_uses_remaining_context_and_explicit_limits_win() {
+        let limit = |value: Value, configured, prompt| {
+            output_limit(value.as_object().unwrap(), configured, prompt, 262144)
+        };
+        assert_eq!(limit(serde_json::json!({}), 262144, 144).unwrap(), 262000);
+        assert_eq!(
+            limit(serde_json::json!({"max_tokens":null}), 262144, 144).unwrap(),
+            262000
+        );
+        assert_eq!(limit(serde_json::json!({}), 1024, 144).unwrap(), 1024);
+        assert_eq!(limit(serde_json::json!({}), 1024, 262140).unwrap(), 4);
+        assert_eq!(
+            limit(serde_json::json!({"max_tokens":4096}), 1024, 144).unwrap(),
+            4096
+        );
+        assert_eq!(
+            limit(
+                serde_json::json!({"max_tokens":32,"max_completion_tokens":64}),
+                262144,
+                144
+            )
+            .unwrap(),
+            64
+        );
+        assert_eq!(
+            limit(
+                serde_json::json!({"max_tokens":32,"max_completion_tokens":null}),
+                262144,
+                144
+            )
+            .unwrap(),
+            32
+        );
+        for body in [
+            serde_json::json!({"max_tokens":0}),
+            serde_json::json!({"max_tokens":-1}),
+            serde_json::json!({"max_tokens":262144}),
+            serde_json::json!({"max_tokens":"32"}),
+        ] {
+            assert!(limit(body, 262144, 144).is_err());
+        }
+        assert!(limit(serde_json::json!({}), 262144, 262144).is_err());
+        assert!(limit(serde_json::json!({}), 262144, 262145).is_err());
+    }
+    #[test]
+    fn absent_sampling_ranges_fix_distribution_parameters_and_preserve_seed() {
+        let defaults = SamplingParameters {
+            seed: 123,
+            temperature: 1.,
+            top_p: 0.95,
+            top_k: -1,
+            ..SamplingParameters::default()
+        };
+        let ranges = SamplingRanges::default();
+        let empty = sampling_parameters(&Map::new(), &defaults, &ranges).unwrap();
+        assert_eq!(empty.top_k, -1);
+        assert_eq!(empty.temperature, 1.);
+        let values = serde_json::json!({"seed":0,"temperature":0.,"top_p":1,"top_k":0,
+            "min_p":1.,"repetition_penalty":0.,"presence_penalty":-3.,"frequency_penalty":9.});
+        let explicit = sampling_parameters(values.as_object().unwrap(), &defaults, &ranges).unwrap();
+        assert_eq!(explicit.seed, 0);
+        assert_eq!(explicit.values(), defaults.values());
+        assert_eq!(explicit.top_k, defaults.top_k);
+        assert_eq!(defaults.seed, 123);
+        assert_eq!(defaults.temperature, 1.);
+    }
+
+    #[test]
+    fn sampling_clamps_at_inclusive_model_bounds_before_validation_and_narrowing() {
+        let defaults = SamplingParameters::default();
+        let ranges = SamplingRanges {
+            temperature: Some(SamplingRange { min: 0.5, max: 1.5 }),
+            top_p: Some(SamplingRange { min: 0.5, max: 1. }),
+            min_p: Some(SamplingRange { min: 0., max: 0.5 }),
+            repetition_penalty: Some(SamplingRange { min: 0.5, max: 2. }),
+            presence_penalty: Some(SamplingRange { min: -2., max: 2. }),
+            frequency_penalty: Some(SamplingRange { min: -1., max: 1. }),
+            top_k: Some(SamplingRange { min: 1, max: 100 }),
+        };
+        for (value, top_k, expected, expected_k) in [
+            (
+                -1e100,
+                serde_json::json!(i64::MIN),
+                [0.5, 0.5, 0., 0.5, -2., -1.],
+                1,
+            ),
+            (
+                1e100,
+                serde_json::json!(u64::MAX),
+                [1.5, 1., 0.5, 2., 2., 1.],
+                100,
+            ),
+            (0.5, serde_json::json!(50), [0.5; 6], 50),
+        ] {
+            let body = serde_json::json!({"seed":u64::MAX,"temperature":value,"top_p":value,
+                "min_p":value,"repetition_penalty":value,"presence_penalty":value,"frequency_penalty":value,"top_k":top_k});
+            let result = sampling_parameters(body.as_object().unwrap(), &defaults, &ranges).unwrap();
+            assert_eq!(result.values(), expected);
+            assert_eq!(result.top_k, expected_k);
+            assert_eq!(result.seed, u64::MAX);
+        }
+    }
+
+    #[test]
+    fn sampling_rejects_nonnumeric_values_and_fractional_top_k() {
+        for body in [
+            serde_json::json!({"temperature":"0.5"}),
+            serde_json::json!({"temperature":false}),
+            serde_json::json!({"top_k":1.5}),
+            serde_json::json!({"seed":-1}),
+        ] {
+            assert!(
+                sampling_parameters(
+                    body.as_object().unwrap(),
+                    &SamplingParameters::default(),
+                    &SamplingRanges::default()
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn sampling_parameters_from_options_matches_json_map_path_and_rejects_nonfinite() {
+        use crate::server::inference::Sampling;
+        let defaults = SamplingParameters {
+            seed: 123,
+            temperature: 0.7,
+            top_p: 0.95,
+            min_p: 0.05,
+            repetition_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            top_k: 40,
+        };
+        let ranges = SamplingRanges {
+            temperature: Some(SamplingRange { min: 0.2, max: 1.5 }),
+            top_p: Some(SamplingRange { min: 0.5, max: 1.0 }),
+            min_p: Some(SamplingRange { min: 0.0, max: 0.5 }),
+            repetition_penalty: Some(SamplingRange { min: 0.8, max: 2.0 }),
+            presence_penalty: Some(SamplingRange { min: -2.0, max: 2.0 }),
+            frequency_penalty: Some(SamplingRange { min: -1.0, max: 1.0 }),
+            top_k: Some(SamplingRange { min: 1, max: 100 }),
+        };
+        let cases = [
+            Sampling::default(),
+            Sampling {
+                seed: Some(0),
+                temperature: Some(0.0),
+                top_p: Some(1.0),
+                min_p: Some(1.0),
+                top_k: Some(serde_json::Number::from(0)),
+                repetition_penalty: Some(0.0),
+                presence_penalty: Some(-3.0),
+                frequency_penalty: Some(9.0),
+            },
+            Sampling {
+                seed: Some(u64::MAX),
+                temperature: Some(-1e100),
+                top_p: Some(1e100),
+                min_p: Some(0.25),
+                top_k: Some(serde_json::Number::from(i64::MIN)),
+                repetition_penalty: Some(1.2),
+                presence_penalty: Some(0.5),
+                frequency_penalty: Some(-0.5),
+            },
+            Sampling {
+                seed: Some(42),
+                temperature: Some(0.85),
+                top_p: Some(0.9),
+                min_p: Some(0.1),
+                top_k: Some(serde_json::Number::from(u64::MAX)),
+                repetition_penalty: Some(1.1),
+                presence_penalty: Some(0.0),
+                frequency_penalty: Some(0.0),
+            },
+        ];
+        for rset in [SamplingRanges::default(), ranges.clone()] {
+            for sample in &cases {
+                let map = serde_json::to_value(sample)
+                    .unwrap()
+                    .as_object()
+                    .unwrap()
+                    .clone();
+                let via_map = sampling_parameters(&map, &defaults, &rset).unwrap();
+                let direct = sampling_parameters_from_options(sample, &defaults, &rset).unwrap();
+                assert_eq!(direct.seed, via_map.seed);
+                assert_eq!(direct.values(), via_map.values());
+                assert_eq!(direct.top_k, via_map.top_k);
+            }
+        }
+        // Fractional top_k is rejected identically.
+        let frac = Sampling {
+            top_k: serde_json::Number::from_f64(1.5),
+            ..Sampling::default()
+        };
+        assert!(sampling_parameters_from_options(&frac, &defaults, &ranges).is_err());
+
+        // Non-finite floats are rejected explicitly rather than silently falling back via JSON null.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let s = Sampling {
+                temperature: Some(bad),
+                ..Sampling::default()
+            };
+            let err = sampling_parameters_from_options(&s, &defaults, &ranges)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("temperature must be a finite number"), "{err}");
+        }
+    }
+
+    #[test]
+    fn output_limit_from_opt_matches_json_map_path() {
+        for (opt, configured, prompt, context) in [
+            (None, 262_144, 144, 262_144),
+            (None, 1024, 144, 262_144),
+            (None, 1024, 262_140, 262_144),
+            (Some(4096), 1024, 144, 262_144),
+            (Some(0), 1024, 144, 262_144),
+            (Some(262_144), 1024, 144, 262_144),
+            (Some(u64::from(u32::MAX) + 1), 1024, 144, 262_144),
+            (Some(i32::MAX as u64 + 1), 1024, 144, 262_144),
+        ] {
+            let mut map = Map::new();
+            if let Some(limit) = opt {
+                map.insert("max_tokens".into(), limit.into());
+            }
+            let via_map = output_limit(&map, configured, prompt, context);
+            let direct = output_limit_from_opt(opt, configured, prompt, context);
+            match (via_map, direct) {
+                (Ok(a), Ok(b)) => assert_eq!(a, b),
+                (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
+                (a, b) => panic!("mismatch for {opt:?}: map={a:?} vs direct={b:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn tool_matches_name_handles_namespaces_and_underscores_without_allocating() {
+        use crate::server::inference::Tool;
+        let mk = |namespace: Option<&str>, name: &str| Tool {
+            name: name.into(),
+            namespace: namespace.map(str::to_owned),
+            namespace_description: None,
+            description: String::new(),
+            parameters: serde_json::json!({"type": "object"}),
+            raw_parameters: None,
+            declared_parameters: true,
+            strict: false,
+            custom: false,
+            grammar: None,
+        };
+        let plain = mk(None, "read_file");
+        assert!(tool_matches_name(&plain, "read_file"));
+        assert!(!tool_matches_name(&plain, "ns__read_file"));
+
+        let namespaced = mk(Some("fs"), "read__file");
+        assert!(tool_matches_name(&namespaced, "fs__read__file"));
+        assert!(!tool_matches_name(&namespaced, "fs_read__file"));
+        assert!(!tool_matches_name(&namespaced, "fs__read"));
+        assert!(!tool_matches_name(&namespaced, "read__file"));
+    }
+
+    #[test]
+    fn dsml_guard_preserves_open_vs_closed_schema_enforcement() {
+        use crate::frontend::{Asset, FrontendAssets};
+        use crate::server::inference::{Input, Message, Options, Part, Request, Role, Tool};
+        use sha2::{Digest, Sha256};
+
+        static SERIAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "flare-req-dsml-guard-{}-{}",
+            std::process::id(),
+            SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let tokenizer = crate::grammar::tests::byte_tokenizer_with(&[
+            "<think>",
+            "</think>",
+            "｜DSML｜",
+            "<｜User｜>",
+            "<｜Assistant｜>",
+        ]);
+        let asset = |name: &str, bytes: &[u8]| {
+            let path = root.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            Asset {
+                range: None,
+                path,
+                sha256: format!("{:x}", Sha256::digest(bytes)),
+            }
+        };
+        let frontend = Frontend::load(
+            FrontendAssets {
+                tokenizer: asset(
+                    "tokenizer.json",
+                    tokenizer.to_string(false).unwrap().as_bytes(),
+                ),
+                tokens: Default::default(),
+                chat_template: Some(asset(
+                    "chat_template.jinja",
+                    "{% mark %}<｜User｜>{{ messages[0].content }}<｜Assistant｜>".as_bytes(),
+                )),
+            },
+            Map::new(),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+
+        let mut contract: crate::model::PreparedContract = serde_json::from_str(include_str!(
+            "../../tests/support/contracts/deepseek41.json"
+        ))
+        .unwrap();
+        contract.frontend.image_layout = None;
+        contract.frontend.image_tokens = None;
+        contract.vocabulary = 320;
+        contract.input_vocabulary = 320;
+        contract.vision.max_images = 0;
+        let config = ModelConfig {
+            completion_token_capacity: 16,
+            max_top_logprobs: 0,
+            logprob_token_id_capacity: 0,
+            prepared_sequence_tokens: 4096,
+            contract,
+            model_id: "dsml-guard-fixture".into(),
+            identity: [0; 32],
+            limits: crate::scheduler::SchedulerLimits {
+                request_slots: 4,
+                max_active: 4,
+                max_sequence_tokens: 4096,
+                prefill_chunk_size: 4096,
+                pages: 8192,
+                snapshots: 16,
+            },
+            eos_token_ids: vec![256, 257],
+            sampling_ranges: Default::default(),
+            sampling_defaults: Default::default(),
+            max_new_tokens: 2048,
+            speculative_widths: vec![],
+            speculative_fixed_width: None,
+            speculative_token_capacity: 512,
+            decode_weight_bytes: 0,
+            parallelism: Default::default(),
+        };
+
+        let compiler =
+            crate::grammar::GrammarCompiler::new(frontend.tokenizer(), 320, &[256, 257], &[])
+                .unwrap();
+
+        let request = Request {
+            input: Input::Conversation(vec![Message {
+                role: Role::User,
+                parts: vec![Part::Text("hi".into())],
+                phase: None,
+            }]),
+            checkpoint_hints: vec![],
+            options: Options::default(),
+            tools: vec![
+                Tool {
+                    name: "open_tool".into(),
+                    namespace: None,
+                    namespace_description: None,
+                    description: "open schema".into(),
+                    parameters: serde_json::json!({
+                        "type": "object",
+                        "properties": {"a": {"type": "string"}, "b": {"type": "string"}}
+                    }),
+                    raw_parameters: None,
+                    declared_parameters: true,
+                    strict: false,
+                    custom: false,
+                    grammar: None,
+                },
+                Tool {
+                    name: "closed_tool".into(),
+                    namespace: None,
+                    namespace_description: None,
+                    description: "closed schema".into(),
+                    parameters: serde_json::json!({
+                        "type": "object",
+                        "properties": {"only": {"type": "string"}},
+                        "additionalProperties": false
+                    }),
+                    raw_parameters: None,
+                    declared_parameters: true,
+                    strict: false,
+                    custom: false,
+                    grammar: None,
+                },
+                Tool {
+                    name: "ref_closed_tool".into(),
+                    namespace: None,
+                    namespace_description: None,
+                    description: "non-inline $ref closed schema".into(),
+                    parameters: serde_json::json!({
+                        "$defs": { "A": { "type": "object", "properties": { "from_ref": { "type": "string" } } } },
+                        "$ref": "#/$defs/A",
+                        "additionalProperties": false
+                    }),
+                    raw_parameters: None,
+                    declared_parameters: true,
+                    strict: false,
+                    custom: false,
+                    grammar: None,
+                },
+                Tool {
+                    name: "allof_closed_tool".into(),
+                    namespace: None,
+                    namespace_description: None,
+                    description: "non-inline allOf closed schema".into(),
+                    parameters: serde_json::json!({
+                        "type": "object",
+                        "allOf": [{ "properties": { "from_allof": { "type": "string" } } }],
+                        "additionalProperties": false
+                    }),
+                    raw_parameters: None,
+                    declared_parameters: true,
+                    strict: false,
+                    custom: false,
+                    grammar: None,
+                },
+                Tool {
+                    name: "pattern_closed_tool".into(),
+                    namespace: None,
+                    namespace_description: None,
+                    description: "patternProperties closed schema".into(),
+                    parameters: serde_json::json!({
+                        "type": "object",
+                        "properties": { "fixed": { "type": "string" } },
+                        "patternProperties": { "^x_": { "type": "string" } },
+                        "additionalProperties": false
+                    }),
+                    raw_parameters: None,
+                    declared_parameters: true,
+                    strict: false,
+                    custom: false,
+                    grammar: None,
+                },
+                Tool {
+                    name: "zero_arg_closed_tool".into(),
+                    namespace: None,
+                    namespace_description: None,
+                    description: "explicit zero-argument closed object schema".into(),
+                    parameters: serde_json::json!({
+                        "type": "object",
+                        "additionalProperties": false
+                    }),
+                    raw_parameters: None,
+                    declared_parameters: true,
+                    strict: false,
+                    custom: false,
+                    grammar: None,
+                },
+            ],
+            tool_choice: ToolChoice::Auto,
+            parallel_tool_calls: true,
+            choices: 1,
+        };
+        let prepared = prepare_validated_inference(
+            &frontend, None, &compiler, &config, &request, 0, false, None,
+        )
+        .unwrap();
+        let mut guard = prepared.prompt.dsml_guard.expect("dsml guard enabled");
+        let dsml_id = frontend.encode("｜DSML｜", false).unwrap()[0];
+        let encode_dsml = |s: &str| -> Vec<u32> {
+            let mut out = Vec::new();
+            for (i, part) in s.split("｜DSML｜").enumerate() {
+                if i > 0 {
+                    out.push(dsml_id);
+                }
+                if !part.is_empty() {
+                    out.extend(frontend.encode(part, false).unwrap());
+                }
+            }
+            out
+        };
+        // Open-schema tool allows arbitrary unseen parameter names.
+        for tok in encode_dsml(
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"open_tool\"><｜DSML｜ parameter name=\"extra\">ok</｜DSML｜ parameter></｜DSML｜ invoke>",
+        ) {
+            assert!(matches!(
+                guard.check(tok),
+                crate::output::tml::TmlGuardDecision::Allow
+            ));
+        }
+        // Non-inline schemas ($ref, allOf, patternProperties) with `additionalProperties: false`
+        // must not block valid parameters declared outside root `properties`.
+        for invoke in [
+            "<｜DSML｜ invoke name=\"ref_closed_tool\"><｜DSML｜ parameter name=\"from_ref\">ok</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"allof_closed_tool\"><｜DSML｜ parameter name=\"from_allof\">ok</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"pattern_closed_tool\"><｜DSML｜ parameter name=\"x_dyn\">ok</｜DSML｜ parameter></｜DSML｜ invoke>",
+        ] {
+            for tok in encode_dsml(invoke) {
+                assert!(
+                    matches!(guard.check(tok), crate::output::tml::TmlGuardDecision::Allow),
+                    "non-inline closed schema must not block valid parameter in {invoke}"
+                );
+            }
+        }
+        // Zero-arg closed schema allows immediate close without parameters, and masks any parameter attempt.
+        for tok in encode_dsml("<｜DSML｜ invoke name=\"zero_arg_closed_tool\"></｜DSML｜ invoke>") {
+            assert!(matches!(
+                guard.check(tok),
+                crate::output::tml::TmlGuardDecision::Allow
+            ));
+        }
+        // Closed-schema tool rejects undeclared parameter name `bad` before closing quote.
+        let mut masked = false;
+        for tok in encode_dsml("<｜DSML｜ invoke name=\"closed_tool\"><｜DSML｜ parameter name=\"bad\"") {
+            if matches!(
+                guard.check(tok),
+                crate::output::tml::TmlGuardDecision::MaskSingleStep(_)
+            ) {
+                masked = true;
+                break;
+            }
+        }
+        assert!(masked, "closed_tool must mask undeclared parameter name");
+    }
+
+    #[test]
+    fn inline_closed_schema_params_excludes_non_inline_keywords_and_accepts_simple_closed_objects() {
+        assert_eq!(
+            inline_closed_schema_params(&serde_json::json!({
+                "type": "object",
+                "properties": {"a": {"type": "string"}},
+                "additionalProperties": false
+            })),
+            Some(vec!["a".to_owned()])
+        );
+        assert_eq!(
+            inline_closed_schema_params(&serde_json::json!({
+                "type": "object",
+                "additionalProperties": false
+            })),
+            Some(Vec::new())
+        );
+        for non_inline in [
+            serde_json::json!({"$ref": "#/$defs/A", "additionalProperties": false}),
+            serde_json::json!({"$dynamicRef": "#A", "additionalProperties": false}),
+            serde_json::json!({"$recursiveRef": "#", "additionalProperties": false}),
+            serde_json::json!({"type": "object", "allOf": [{"properties": {"a": {}}}], "additionalProperties": false}),
+            serde_json::json!({"type": "object", "anyOf": [{"properties": {"a": {}}}], "additionalProperties": false}),
+            serde_json::json!({"type": "object", "oneOf": [{"properties": {"a": {}}}], "additionalProperties": false}),
+            serde_json::json!({"type": "object", "properties": {"a": {}}, "patternProperties": {"^x_": {}}, "additionalProperties": false}),
+            serde_json::json!({"type": "object", "dependentSchemas": {"a": {}}, "additionalProperties": false}),
+            serde_json::json!({"type": "object", "dependencies": {"a": {}}, "additionalProperties": false}),
+            serde_json::json!({"type": "object", "if": {}, "then": {}, "additionalProperties": false}),
+            serde_json::json!({"type": "object", "else": {}, "additionalProperties": false}),
+            serde_json::json!({"type": "object", "properties": "invalid", "additionalProperties": false}),
+            serde_json::json!({"additionalProperties": false}),
+            serde_json::json!({"type": "object", "properties": {"a": {}}, "additionalProperties": true}),
+            serde_json::json!({"type": "object", "properties": {"k".repeat(crate::output::dsml::MAX_KEY_BYTES + 1): {"type": "string"}}, "additionalProperties": false}),
+        ] {
+            assert_eq!(
+                inline_closed_schema_params(&non_inline),
+                None,
+                "schema must not be treated as inline closed-object: {non_inline}"
+            );
+        }
+    }
+
+    #[test]
+    fn dsml_protocol_stop_mid_call_formats_chat_and_messages_buffered_and_streaming() {
+        use crate::output::{Input, ModelOutput, Termination, dsml::DsmlOutput, tagged::OutputConfig};
+        use crate::server::protocol::{Encoder, PromptUsage, Protocol};
+
+        let make_events = || {
+            let mut parser = DsmlOutput::<false>::new(OutputConfig {
+                structured: false,
+                start: crate::output::tagged::OutputStart::Content,
+                tools: vec![serde_json::json!({
+                    "type": "function",
+                    "function": {
+                        "name": "t",
+                        "parameters": {
+                            "type": "object",
+                            "properties": { "a": { "type": "string" } }
+                        }
+                    }
+                })],
+            });
+            let mut events = Vec::new();
+            for chunk in [
+                "<｜DSML｜tool_calls><｜DSML｜invoke name=\"t\">",
+                "<｜DSML｜parameter name=\"a\" string=\"true\">partial",
+            ] {
+                events.extend(parser.push(Input::Text(chunk)).unwrap());
+            }
+            events.extend(parser.finish(Termination::ProtocolStop).unwrap());
+            events
+        };
+
+        // Chat Completions: streaming emits eager tool_calls delta then finish_reason="stop",
+        // while buffered response omits the unfinished call and reports finish_reason="stop".
+        let mut chat_encoder = Encoder::new(
+            Protocol::Chat,
+            "chatcmpl-dsml-pstop".into(),
+            "test-model".into(),
+            0,
+            1,
+            vec![PromptUsage {
+                tokens: 1,
+                image_tokens: 0,
+            }],
+            vec![],
+            ToolChoice::Auto,
+            true,
+            false,
+            serde_json::Value::Null,
+        );
+        let mut chat_frames = chat_encoder.apply(0, make_events()).unwrap();
+        chat_frames.extend(
+            chat_encoder
+                .finish(0, Termination::ProtocolStop, 4, 0, None)
+                .unwrap(),
+        );
+        assert!(
+            chat_frames
+                .iter()
+                .any(|f| !f.done && f.data().to_string().contains("\"tool_calls\"")),
+            "streaming Chat SSE emits eager tool_calls delta before ProtocolStop"
+        );
+        assert!(
+            chat_frames
+                .iter()
+                .any(|f| !f.done && f.data()["choices"][0]["finish_reason"] == "stop"),
+            "ProtocolStop terminates eagerly-streamed Chat SSE with finish_reason=stop"
+        );
+        let chat_buffered = chat_encoder.response();
+        assert_eq!(chat_buffered["choices"][0]["finish_reason"], "stop");
+        assert!(
+            chat_buffered["choices"][0]["message"].get("tool_calls").is_none(),
+            "buffered Chat omits unfinished DSML call on ProtocolStop"
+        );
+
+        // Anthropic Messages: streaming emits content_block_start, input_json_delta,
+        // content_block_stop, message_delta(stop_reason="end_turn"), and message_stop;
+        // buffered response omits the unfinished tool_use block and reports stop_reason="end_turn".
+        let mut msg_encoder = Encoder::new(
+            Protocol::Messages,
+            "msg-dsml-pstop".into(),
+            "test-model".into(),
+            0,
+            1,
+            vec![PromptUsage {
+                tokens: 1,
+                image_tokens: 0,
+            }],
+            vec![],
+            ToolChoice::Auto,
+            true,
+            false,
+            serde_json::Value::Null,
+        );
+        let mut msg_frames = msg_encoder.apply(0, make_events()).unwrap();
+        msg_frames.extend(
+            msg_encoder
+                .finish(0, Termination::ProtocolStop, 4, 0, None)
+                .unwrap(),
+        );
+        assert!(
+            msg_frames.iter().any(|f| {
+                f.event.as_deref() == Some("content_block_start")
+                    && f.data()["content_block"]["type"] == "tool_use"
+            }),
+            "streaming Messages SSE emits eager tool_use content_block_start before ProtocolStop"
+        );
+        assert!(
+            msg_frames.iter().any(|f| {
+                f.event.as_deref() == Some("content_block_delta")
+                    && f.data()["delta"]["type"] == "input_json_delta"
+            }),
+            "streaming Messages SSE emits input_json_delta before ProtocolStop"
+        );
+        assert!(
+            msg_frames
+                .iter()
+                .any(|f| f.event.as_deref() == Some("content_block_stop")),
+            "streaming Messages SSE closes open tool_use block on ProtocolStop"
+        );
+        assert!(
+            msg_frames.iter().any(|f| {
+                f.event.as_deref() == Some("message_delta")
+                    && f.data()["delta"]["stop_reason"] == "end_turn"
+            }),
+            "streaming Messages SSE ends with message_delta stop_reason=end_turn on ProtocolStop"
+        );
+        assert!(
+            msg_frames
+                .iter()
+                .any(|f| f.event.as_deref() == Some("message_stop")),
+            "streaming Messages SSE emits terminal message_stop"
+        );
+        let msg_buffered = msg_encoder.response();
+        assert_eq!(msg_buffered["stop_reason"], "end_turn");
+        assert!(
+            !msg_buffered["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["type"] == "tool_use"),
+            "buffered Messages omits unfinished DSML tool_use on ProtocolStop"
+        );
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark (--release -- --ignored --nocapture)"]
+    fn bench_request_prep_sampling_stops_and_dsml_guard_setup() {
+        use crate::server::inference::{Sampling, Tool};
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let defaults = SamplingParameters {
+            temperature: 0.7,
+            ..SamplingParameters::default()
+        };
+        let ranges = SamplingRanges {
+            temperature: Some(SamplingRange { min: 0.01, max: 2.0 }),
+            top_p: Some(SamplingRange { min: 0.1, max: 1.0 }),
+            min_p: Some(SamplingRange { min: 0.0, max: 1.0 }),
+            repetition_penalty: Some(SamplingRange { min: 0.5, max: 2.0 }),
+            presence_penalty: Some(SamplingRange { min: -2.0, max: 2.0 }),
+            frequency_penalty: Some(SamplingRange { min: -2.0, max: 2.0 }),
+            top_k: Some(SamplingRange { min: -1, max: 200 }),
+        };
+        let sampling_opts = Sampling {
+            seed: Some(7),
+            temperature: Some(0.6),
+            top_p: Some(0.95),
+            min_p: Some(0.0),
+            top_k: Some(serde_json::Number::from(40)),
+            repetition_penalty: Some(1.0),
+            presence_penalty: Some(0.0),
+            frequency_penalty: Some(0.0),
+        };
+        let stop_sequences = vec![vec![128_001u32, 128_002], vec![128_009]];
+        let tools: Vec<Tool> = (0..20)
+            .map(|i| {
+                let mut props = Map::new();
+                for p in 0..8 {
+                    props.insert(format!("arg_{p}"), serde_json::json!({"type": "string"}));
+                }
+                Tool {
+                    name: format!("tool_{i}"),
+                    namespace: None,
+                    namespace_description: None,
+                    description: format!("Run tool {i}"),
+                    parameters: serde_json::json!({"type": "object", "properties": props}),
+                    raw_parameters: None,
+                    declared_parameters: true,
+                    strict: false,
+                    custom: false,
+                    grammar: None,
+                }
+            })
+            .collect();
+
+        let iters = 5_000usize;
+        let mut old_us = Vec::with_capacity(5);
+        let mut new_us = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            let mut acc = 0u64;
+            for _ in 0..iters {
+                let mut object = serde_json::to_value(&sampling_opts)
+                    .unwrap()
+                    .as_object()
+                    .unwrap()
+                    .clone();
+                object.insert("max_tokens".into(), 4096u64.into());
+                let sp = sampling_parameters(&object, &defaults, &ranges).unwrap();
+                let lim = output_limit(&object, 8192, 18_432, 131_072).unwrap();
+                let seqs = stop_sequences.clone();
+                crate::server::stops::TokenStops::new(seqs.clone(), 129_280).unwrap();
+                let mut declared = std::collections::HashMap::with_capacity(tools.len());
+                let mut closed = std::collections::HashSet::new();
+                for tool in &tools {
+                    let native = tool.native_name();
+                    if let Some(props) = tool.parameters.get("properties").and_then(Value::as_object) {
+                        declared.insert(native.clone(), props.keys().cloned().collect::<Vec<_>>());
+                    }
+                    if tool.parameters.get("additionalProperties").and_then(Value::as_bool) == Some(false) {
+                        closed.insert(native);
+                    }
+                }
+                acc = acc.wrapping_add(sp.seed + u64::from(lim) + declared.len() as u64 + closed.len() as u64 + seqs.len() as u64);
+            }
+            black_box(acc);
+            old_us.push(t0.elapsed().as_secs_f64() * 1e6 / iters as f64);
+
+            let t1 = Instant::now();
+            let mut acc2 = 0u64;
+            for _ in 0..iters {
+                let sp = sampling_parameters_from_options(&sampling_opts, &defaults, &ranges).unwrap();
+                let lim = output_limit_from_opt(Some(4096), 8192, 18_432, 131_072).unwrap();
+                crate::server::stops::TokenStops::validate(&stop_sequences, 129_280).unwrap();
+                let seqs = stop_sequences.clone();
+                let mut declared: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+                let mut closed: std::collections::HashSet<String> = std::collections::HashSet::new();
+                for tool in &tools {
+                    if tool.parameters.get("additionalProperties").and_then(Value::as_bool) == Some(false) {
+                        let native = tool.native_name();
+                        if let Some(props) = tool.parameters.get("properties").and_then(Value::as_object) {
+                            declared.insert(native.clone(), props.keys().cloned().collect::<Vec<_>>());
+                        }
+                        closed.insert(native);
+                    }
+                }
+                acc2 = acc2.wrapping_add(sp.seed + u64::from(lim) + declared.len() as u64 + closed.len() as u64 + seqs.len() as u64);
+            }
+            black_box(acc2);
+            new_us.push(t1.elapsed().as_secs_f64() * 1e6 / iters as f64);
+        }
+        old_us.sort_by(f64::total_cmp);
+        new_us.sort_by(f64::total_cmp);
+        println!(
+            "BENCH_REQUEST_PREP_META(tools=20, open_schema): old={:.2}us new={:.2}us speedup={:.2}x",
+            old_us[2],
+            new_us[2],
+            old_us[2] / new_us[2]
+        );
+    }
+}
+
+fn describe_images(
+    sources: &[String],
+    processor: Option<&ImageProcessor>,
+    input_store: Option<&flare_selene::input::InputStore>,
+) -> Result<Vec<crate::frontend::images::ImageInput>> {
+    use crate::frontend::images::{ImageDescription, ImageEncoding, ImageInput};
+    use std::sync::Arc;
+
+    // Every image is described and costed before the budget verdict, so a rejection reports
+    // the request's complete image-token total and the image that crossed the budget.
+    // Images past the overrun are costed but not retained.
+    let mut images = Vec::new();
+    let mut image_patches = 0usize;
+    let mut overrun = None;
+    for (index, url) in sources.iter().enumerate() {
+        let processor = processor.ok_or_else(|| {
+            Error::admission(
+                AdmissionError::Feature,
+                "prepared model does not support image inputs",
+            )
+        })?;
+        processor
+            .check_batch(index + 1, 0)
+            .map_err(|error| error.admission_context(AdmissionError::Image))?;
+        let (data, encoding) =
+            if let Some(data) = url.strip_prefix("data:image/png;base64,") {
+                (data, ImageEncoding::Png)
+            } else if let Some(data) = url.strip_prefix("data:image/jpeg;base64,") {
+                (data, ImageEncoding::Jpeg)
+            } else if let Some(data) = url.strip_prefix("data:image/webp;base64,") {
+                (data, ImageEncoding::Webp)
+            } else if let Some(data) = url.strip_prefix("data:image/gif;base64,") {
+                (data, ImageEncoding::Gif)
+            } else {
+                return Err(Error::admission(
+                    AdmissionError::Image,
+                    "image input requires a base64 PNG, JPEG, WebP, or GIF data URL",
+                ));
+            };
+        if data.len() > processor.max_encoded_bytes().div_ceil(3).saturating_mul(4) {
+            return Err(Error::admission(
+                AdmissionError::Image,
+                "encoded image exceeds the configured byte limit",
+            ));
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .map_err(|error| {
+                Error::Admission(AdmissionError::Image(Failure::caused_by(
+                    format!("invalid image base64: {error}"),
+                    error,
+                )))
+            })?;
+        if bytes.len() > processor.max_encoded_bytes() {
+            return Err(Error::admission(
+                AdmissionError::Image,
+                "encoded image exceeds the configured byte limit",
+            ));
+        }
+        let source_key = processor.source_identity(encoding, &bytes);
+        let _source_guard = input_store.map(|store| store.source_guard(source_key));
+        let description = input_store.and_then(|store| {
+            let record = store.get_blocking(source_key, false)?;
+            let description = ImageDescription::decode(&record.metadata).ok().filter(|description| {
+                processor.geometry(description.width, description.height).ok()
+                    == Some(description.geometry)
+            });
+            if description.is_none() {
+                store.invalidate(source_key);
+            }
+            description
+        });
+        let (description, decoded) = match description {
+            Some(description) => (description, None),
+            None => {
+                let image = processor.decode_encoded(encoding, &bytes)
+                    .map_err(|error| error.admission_context(AdmissionError::Image))?;
+                let description = processor.describe_image(&image)
+                    .map_err(|error| error.admission_context(AdmissionError::Image))?;
+                if let Some(store) = input_store {
+                    store.insert(source_key, Arc::new(flare_selene::input::PreparedInputRecord {
+                        metadata: description.encode()?.into(),
+                        payload: None,
+                    }));
+                }
+                (description, Some(image))
+            }
+        };
+        let geometry = processor
+            .geometry(description.width, description.height)
+            .map_err(|error| error.admission_context(AdmissionError::Image))?;
+        image_patches = image_patches
+            .checked_add(geometry.patches)
+            .ok_or_else(|| Error::admission(AdmissionError::Image, "image patch count overflow"))?;
+        if overrun.is_none() && image_patches > processor.limits().max_total_patches {
+            overrun = Some(crate::frontend::images::ImageOverrun {
+                ordinal: index + 1,
+                width: description.width,
+                height: description.height,
+                tokens: geometry.tokens,
+            });
+        }
+        if overrun.is_none() {
+            images.push(ImageInput {
+                description,
+                source: processor.encoded_source(encoding, bytes.into(), decoded),
+            });
+        }
+    }
+    if let Some(processor) = processor.filter(|_| !sources.is_empty()) {
+        processor
+            .check_budget(sources.len(), image_patches, overrun)
+            .map_err(|error| error.admission_context(AdmissionError::Image))?;
+    }
+    Ok(images)
+}
+
+#[cfg(test)]
+#[path = "request/recipient_tests.rs"]
+mod recipient_tests;
+
+#[cfg(test)]
+#[path = "request/tml_tests.rs"]
+mod tml_tests;

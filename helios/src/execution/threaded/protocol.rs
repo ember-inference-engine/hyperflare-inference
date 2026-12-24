@@ -1,0 +1,421 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+use std::{fmt::Write as _, time::Duration};
+
+use super::{ExecutionManifest, Fence, FrameCompletion, Result, VecDeque, invalid};
+use crate::execution::GraphKind;
+
+pub(crate) trait PendingFrame {
+    fn fence(&self) -> Fence;
+    fn graph(&self) -> usize;
+    fn blocks_following(&self) -> bool;
+    fn committed(&self) -> bool;
+    fn ready(&self) -> &[bool];
+    fn ready_mut(&mut self) -> &mut [bool];
+    fn completions(&self) -> &[Option<FrameCompletion>];
+    fn completions_mut(&mut self) -> &mut [Option<FrameCompletion>];
+}
+
+/// Whether submitting a graph of `kind` requires an empty execution queue ahead of it.
+///
+/// Ordinary pipelining steps (`kind.pipelines() && !blocks_following`) overlap freely
+/// behind any committed non-blocking step. Trailing feedback barriers (`blocks_following`)
+/// on `Prefill` or `TerminalPrefill` may chain only behind non-feedback `Prefill` work;
+/// all other blocking steps (including `Decode` or `Speculative` with `blocks_following`)
+/// require an empty queue.
+pub(in crate::execution) fn step_requires_empty_queue(
+    kind: GraphKind,
+    requires_empty_queue: bool,
+    blocks_following: bool,
+    pending_all_non_feedback_prefill: bool,
+) -> bool {
+    let can_chain = (kind.pipelines() && !blocks_following)
+        || (matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+            && pending_all_non_feedback_prefill);
+    requires_empty_queue || !can_chain
+}
+
+#[inline]
+fn is_split_proposal_at(
+    manifest: &ExecutionManifest,
+    split_proposal_graphs: Option<&[bool]>,
+    graph: usize,
+) -> bool {
+    match split_proposal_graphs {
+        Some(flags) => flags.get(graph).copied().unwrap_or(false),
+        None => manifest
+            .graphs
+            .get(graph)
+            .is_some_and(|g| manifest.is_split_proposal(g)),
+    }
+}
+
+#[inline]
+fn graph_pipelines_at(
+    manifest: &ExecutionManifest,
+    split_proposal_graphs: Option<&[bool]>,
+    graph: usize,
+) -> bool {
+    manifest.graphs.get(graph).is_some_and(|g| {
+        g.kind.pipelines() && !is_split_proposal_at(manifest, split_proposal_graphs, graph)
+    })
+}
+
+pub(crate) fn can_submit_pending_with_flags<P: PendingFrame>(
+    pending: &VecDeque<P>,
+    barrier: bool,
+    manifest: &ExecutionManifest,
+    split_proposal_graphs: Option<&[bool]>,
+) -> bool {
+    pending.len() < 2
+        && pending.back().is_none_or(|frame| frame.committed())
+        && (!barrier || pending.is_empty())
+        && !pending.iter().any(|frame| {
+            frame.blocks_following()
+                || !graph_pipelines_at(manifest, split_proposal_graphs, frame.graph())
+        })
+}
+
+#[cfg(test)]
+pub(crate) fn can_submit_pending<P: PendingFrame>(
+    pending: &VecDeque<P>,
+    barrier: bool,
+    manifest: &ExecutionManifest,
+) -> bool {
+    can_submit_pending_with_flags(pending, barrier, manifest, None)
+}
+
+pub(crate) fn can_submit_pending_step_with_flags<P: PendingFrame>(
+    pending: &VecDeque<P>,
+    graph: usize,
+    requires_empty_queue: bool,
+    blocks_following: bool,
+    manifest: &ExecutionManifest,
+    split_proposal_graphs: Option<&[bool]>,
+) -> bool {
+    let Some(descriptor) = manifest.graphs.get(graph) else {
+        return false;
+    };
+    let is_split_proposal = is_split_proposal_at(manifest, split_proposal_graphs, graph);
+    let must_be_empty = if is_split_proposal {
+        true
+    } else {
+        let kind = descriptor.kind;
+        let blocks_following = blocks_following || !kind.pipelines();
+        let pending_all_non_feedback_prefill = pending.iter().all(|frame| {
+            !frame.blocks_following() && manifest.graphs[frame.graph()].kind == GraphKind::Prefill
+        });
+        step_requires_empty_queue(
+            kind,
+            requires_empty_queue,
+            blocks_following,
+            pending_all_non_feedback_prefill,
+        )
+    };
+    can_submit_pending_with_flags(pending, must_be_empty, manifest, split_proposal_graphs)
+}
+
+#[cfg(test)]
+pub(crate) fn can_submit_pending_step<P: PendingFrame>(
+    pending: &VecDeque<P>,
+    graph: usize,
+    requires_empty_queue: bool,
+    blocks_following: bool,
+    manifest: &ExecutionManifest,
+) -> bool {
+    can_submit_pending_step_with_flags(
+        pending,
+        graph,
+        requires_empty_queue,
+        blocks_following,
+        manifest,
+        None,
+    )
+}
+
+pub(crate) fn record_ready<P: PendingFrame>(
+    pending: &mut VecDeque<P>,
+    peer: usize,
+    fence: Fence,
+    graph: usize,
+) -> Result<()> {
+    let frame = pending
+        .iter_mut()
+        .find(|frame| frame.fence() == fence)
+        .ok_or_else(|| invalid("unexpected rank readiness fence"))?;
+    if frame.graph() != graph || frame.ready()[peer] || frame.committed() {
+        return Err(invalid("rank readiness identity or state differs"));
+    }
+    frame.ready_mut()[peer] = true;
+    Ok(())
+}
+
+pub(crate) fn record_local_completion<P: PendingFrame>(
+    pending: &mut VecDeque<P>,
+    completion: FrameCompletion,
+) -> Result<()> {
+    let frame = pending
+        .iter_mut()
+        .find(|frame| frame.fence() == completion.fence)
+        .ok_or_else(|| invalid("unexpected rank-zero completion fence"))?;
+    if !frame.committed() || frame.graph() != completion.graph_index {
+        return Err(invalid("rank-zero completion identity or state differs"));
+    }
+    if frame.completions()[0].is_some() {
+        return Err(invalid("duplicate rank-zero completion"));
+    }
+    frame.completions_mut()[0] = Some(completion);
+    Ok(())
+}
+
+pub(crate) fn record_peer_completion<P: PendingFrame>(
+    pending: &mut VecDeque<P>,
+    peer: usize,
+    completion: FrameCompletion,
+) -> Result<()> {
+    let expected = pending
+        .iter_mut()
+        .find(|frame| frame.completions()[peer + 1].is_none())
+        .ok_or_else(|| invalid("unexpected rank completion"))?;
+    if !expected.committed()
+        || expected.fence() != completion.fence
+        || expected.graph() != completion.graph_index
+    {
+        return Err(invalid("rank completion order or identity differs"));
+    }
+    expected.completions_mut()[peer + 1] = Some(completion);
+    Ok(())
+}
+
+pub(crate) fn ready_to_commit<P: PendingFrame>(frame: &P) -> bool {
+    !frame.committed() && frame.ready().iter().all(|ready| *ready)
+}
+
+pub(crate) fn dispatch_commit<P>(
+    peers: &mut [P],
+    mut send: impl FnMut(&mut P) -> Result<()>,
+) -> Result<()> {
+    for peer in peers {
+        send(peer)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn commit_and_launch<P>(
+    peers: &mut [P],
+    send: impl FnMut(&mut P) -> Result<()>,
+    local_submit: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    dispatch_commit(peers, send)?;
+    local_submit()
+}
+
+pub(crate) fn pop_completed_front<P: PendingFrame>(pending: &mut VecDeque<P>) -> Option<P> {
+    if !pending
+        .front()
+        .is_some_and(|frame| frame.completions().iter().all(Option::is_some))
+    {
+        return None;
+    }
+    pending.pop_front()
+}
+
+pub(crate) fn format_completion_deadline_error<P: PendingFrame>(
+    frame: &P,
+    manifest: &ExecutionManifest,
+    elapsed: Duration,
+    pending_count: usize,
+) -> String {
+    let mut message = String::from("tensor-parallel graph completion deadline expired:");
+    match manifest.graphs.get(frame.graph()) {
+        Some(graph) => {
+            let _ = write!(
+                message,
+                " graph={} (index={}, kind={:?}, batch={}, tokens={}, packed={})",
+                graph.name,
+                frame.graph(),
+                graph.kind,
+                graph.batch_capacity,
+                graph.token_capacity,
+                graph.packed_tokens(),
+            );
+        }
+        None => {
+            let _ = write!(message, " graph=<unknown> (index={})", frame.graph());
+        }
+    }
+    let mut ranks_done = Vec::new();
+    let mut ranks_pending = Vec::new();
+    for (rank, completion) in frame.completions().iter().enumerate() {
+        if completion.is_some() {
+            ranks_done.push(rank);
+        } else {
+            ranks_pending.push(rank);
+        }
+    }
+    let _ = write!(
+        message,
+        " fence={} barrier={} committed={} pending={} elapsed_ms={} ranks_done={ranks_done:?} ranks_pending={ranks_pending:?}",
+        frame.fence().0,
+        frame.blocks_following(),
+        frame.committed(),
+        pending_count,
+        elapsed.as_millis(),
+    );
+    if !frame.committed() && !frame.ready().is_empty() {
+        let mut peers_ready = Vec::new();
+        let mut peers_not_ready = Vec::new();
+        for (peer, ready) in frame.ready().iter().enumerate() {
+            if *ready {
+                peers_ready.push(peer + 1);
+            } else {
+                peers_not_ready.push(peer + 1);
+            }
+        }
+        let _ = write!(
+            message,
+            " peers_ready={peers_ready:?} peers_not_ready={peers_not_ready:?}",
+        );
+    }
+    message
+}
+
+#[cfg(test)]
+mod split_proposal_protocol_tests {
+    use super::*;
+    use crate::execution::{GraphDescriptor, SamplingMode};
+
+    struct TestFrame {
+        fence: Fence,
+        graph: usize,
+        blocks_following: bool,
+        committed: bool,
+        ready: Vec<bool>,
+        completions: Vec<Option<FrameCompletion>>,
+    }
+
+    impl PendingFrame for TestFrame {
+        fn fence(&self) -> Fence {
+            self.fence
+        }
+        fn graph(&self) -> usize {
+            self.graph
+        }
+        fn blocks_following(&self) -> bool {
+            self.blocks_following
+        }
+        fn committed(&self) -> bool {
+            self.committed
+        }
+        fn ready(&self) -> &[bool] {
+            &self.ready
+        }
+        fn ready_mut(&mut self) -> &mut [bool] {
+            &mut self.ready
+        }
+        fn completions(&self) -> &[Option<FrameCompletion>] {
+            &self.completions
+        }
+        fn completions_mut(&mut self) -> &mut [Option<FrameCompletion>] {
+            &mut self.completions
+        }
+    }
+
+    fn test_frame(fence: u64, graph: usize, blocks_following: bool) -> TestFrame {
+        TestFrame {
+            fence: Fence(fence),
+            graph,
+            blocks_following,
+            committed: true,
+            ready: vec![true],
+            completions: vec![None, None],
+        }
+    }
+
+    fn split_protocol_manifest() -> ExecutionManifest {
+        let mut manifest = crate::execution::tests::manifest();
+        manifest.completion_token_capacity = 8;
+        let base_inputs = manifest.graphs[0].input_bindings.clone();
+        let make = |name: &str, kind: GraphKind, tokens: usize, packed: usize, drafts: usize, conf: usize, handle: usize| {
+            GraphDescriptor {
+                name: name.into(),
+                kind,
+                sampling_mode: SamplingMode::General,
+                handle,
+                batch_capacity: 2,
+                token_capacity: tokens,
+                packed_token_capacity: packed,
+                prefill_capacity: 0,
+                draft_tokens: drafts,
+                confidence_width: conf,
+                estimated_duration_ns: 0,
+                input_bindings: base_inputs.clone(),
+                tuned_bindings: vec![],
+            }
+        };
+        manifest.graphs = vec![
+            make("decode2", GraphKind::Decode, 1, 0, 0, 0, 1),
+            make("packed-proposal2x8-drafts7", GraphKind::Speculative, 8, 2, 7, 7, 2),
+            make("packed-verify2x8-drafts7-tokens16", GraphKind::Speculative, 8, 16, 7, 0, 3),
+        ];
+        manifest
+    }
+
+    #[test]
+    fn split_proposal_enforces_empty_queue_and_blocks_following_in_protocol() {
+        let manifest = split_protocol_manifest();
+        let flags = manifest.split_proposal_flags();
+        assert_eq!(flags, vec![false, true, false]);
+
+        let empty: VecDeque<TestFrame> = VecDeque::new();
+        assert!(can_submit_pending_step(&empty, 1, false, false, &manifest));
+        assert!(can_submit_pending_step_with_flags(
+            &empty,
+            1,
+            false,
+            false,
+            &manifest,
+            Some(&flags)
+        ));
+
+        // A pipelined Decode in flight blocks a SplitProposal even when caller flags are false.
+        let mut with_decode = VecDeque::new();
+        with_decode.push_back(test_frame(1, 0, false));
+        assert!(can_submit_pending_step(&with_decode, 0, false, false, &manifest));
+        assert!(can_submit_pending_step(&with_decode, 2, false, false, &manifest));
+        assert!(!can_submit_pending_step(&with_decode, 1, false, false, &manifest));
+        assert!(!can_submit_pending_step_with_flags(
+            &with_decode,
+            1,
+            false,
+            false,
+            &manifest,
+            Some(&flags)
+        ));
+
+        // An in-flight SplitProposal blocks any following step even when frame.blocks_following is false.
+        let mut with_proposal = VecDeque::new();
+        with_proposal.push_back(test_frame(1, 1, false));
+        assert!(!can_submit_pending(&with_proposal, false, &manifest));
+        assert!(!can_submit_pending_with_flags(
+            &with_proposal,
+            false,
+            &manifest,
+            Some(&flags)
+        ));
+        assert!(!can_submit_pending_step(&with_proposal, 0, false, false, &manifest));
+        assert!(!can_submit_pending_step(&with_proposal, 2, false, false, &manifest));
+        assert!(!can_submit_pending_step_with_flags(
+            &with_proposal,
+            2,
+            false,
+            false,
+            &manifest,
+            Some(&flags)
+        ));
+    }
+}

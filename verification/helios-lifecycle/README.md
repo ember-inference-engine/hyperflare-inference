@@ -1,0 +1,488 @@
+# Helios lifecycle verification
+
+TLA+ models, Rust observed-edge conformance tests, Kani sequential proofs, and scoped `cargo-mutants` checks verify Helios ownership, rank coordination, cache retention, speculation accounting, offload/async transfers, and validator arithmetic without a GPU or model checkpoint.
+
+## Run the check
+
+Prerequisites: Java 11+ (CI in `.github/workflows/formal-verification.yml` uses Java 21), [TLA+ tools 1.7.4](https://github.com/tlaplus/tlaplus/releases/tag/v1.7.4), Python 3, Cargo, `protoc`, CMake, and a C compiler (for Helios's `server` feature / `libjpeg-turbo`).
+
+```sh
+python3 verification/helios-lifecycle/check.py --tlc-jar /path/to/tla2tools.jar
+```
+
+Use `--java /path/to/java` when Java is outside `PATH`. Use
+`--target-dir /path/to/build-directory` to isolate Cargo outputs from another
+worktree. Use `--jobs N` (`-j N`) to bound parallel TLC and Rust test workers
+(defaults to `min(os.cpu_count(), 32)`). Tool failure, a timeout, a Rust
+assertion, or a TLC violation fails the command. Temporary TLA modules and test
+inputs are removed on exit.
+
+In an idle worktree, add `--mutations` to check deliberate Rust faults in
+retirement fencing, generation validation, unconfirmed drain, rank readiness,
+rank completion, commit dispatch, inherited cache fences, offload aggregation,
+speculative pending bounds, and full-lane page reservation. The runner
+temporarily edits the corresponding Rust source, requires each
+fault to trigger its corresponding behavioral assertion, restores the source,
+then reruns the unmodified implementation and its TLA+ conformance check.
+It also checks that premature cancellation release in a temporary copy of the
+model violates `QueuedReferencesRetainOwnership`.
+Additional model faults check early rank commitment, early queue removal, and
+ownership release after partial dispatch failure, lost inherited fences, and
+speculative pending bounds, and publication before checkpoint-copy completion.
+
+## Scheduler ownership
+
+`Lifecycle.tla` checks two request slots, two queued submissions, four submission
+identities, and two generations per slot. Its initial state represents two
+requests ready for ordinary decode. A slot is free, live, retiring, or paused
+for a checkpoint-preserving park. Each submission retains its fence,
+participating slots and generations, whether it sets a feedback barrier
+(`barrier = 1`, preventing subsequent submissions from queuing behind it), and
+whether it is a prefill step (`prefill = 1`).
+Completion consumes the oldest submission.
+
+| Model operation | Rust implementation |
+|---|---|
+| `Admit` | `RequestScheduler::admit` and `admit_planned` in `helios/src/scheduler.rs` |
+| `Commit` | `RequestScheduler::commit` |
+| `Complete` | `RequestScheduler::complete_inner` and `advance_retirement` |
+| `Cancel` | `RequestScheduler::cancel` and `retire` |
+| `PauseForPark` | `RequestScheduler::pause_for_park` |
+| `FinishForPark` | `RequestScheduler::finish_for_park` |
+| `ToggleGrammar` | `RequestScheduler::set_grammar_constrained` |
+| `UnconfirmedDrain`, `ConfirmedDrain` | `RequestScheduler::release_after_shutdown` |
+
+The invariants require ordered completion, retained ownership and generation
+identity for every queued reference, retirement through the last-use fence,
+trailing feedback-barrier placement (`FeedbackIsExclusive`: no submission
+queues behind a `barrier = 1` entry, and a `barrier = 1` entry may occupy queue
+slot 2 only when both it and the preceding queue slot 1 are prefill steps with
+slot 1 having `barrier = 0`), and exclusive feedback-barrier
+enforcement whenever a live grammar-constrained slot is queued
+(`GrammarRequiresFeedbackBarrier`: `barrier = 1` and `Len(queue) = 1`).
+`ToggleGrammar` flips a live slot's grammar-constrained bit only while that slot
+has no queued submission, and `Commit` requires `barrier = 1` and an empty queue
+whenever any selected slot has `grammar[s] = 1`. Submission and generation bounds stop
+further allocation; identities never wrap. Failed drain is a permitted stutter.
+Confirmed drain clears ownership and grammar flags but does not prohibit later
+admission through the scheduler API.
+
+The Rust test `scheduler::lifecycle_tests::scheduler_matches_lifecycle_model`
+warms two real requests through initialization, prefill, and prompt snapshots.
+It normalizes the completed warmup fences to zero, then explores operation
+sequences through depth 12 and four further submissions. Re-admitted requests
+use the ordinary preparation stages. Equivalent test states are pruned using
+selected request, submission, retirement, resource, and statistics fields.
+This is bounded conformance testing, not exhaustive Rust-state exploration.
+
+Each operation emits its before state, action, and after state. The runner writes
+these observed edges into a temporary `Observed.tla` module whose `Observed.cfg`
+retains every `INVARIANT` from `<module>.cfg` alongside `INVARIANT Corresponds`.
+TLC steps `state` across each observed `before` and `after` projection and checks
+every edge with `AllowedEdge`, which checks exact projection round-trip,
+`ObservedSafe` (type and safety invariants) on both endpoints, and the same
+transition definitions as `Next` in the exhaustive model. Model and Rust state
+are connected through an 18-integer
+projection containing submitted/completed fences, slot phases, generations,
+last-use fences, queue fences, participant masks, feedback barriers,
+per-slot grammar-constrained flags, and per-queue prefill flags.
+Queued generations are checked directly against the real submission lanes in
+Rust; the projection reconstructs them from the retained slot generations.
+
+Rust assertions also check disjoint free/live/retiring private pages and
+snapshots, exact resource retention across cancellation, queued generations,
+pending submission counts, stale handles and plans, malformed generation
+completions, and duplicate or out-of-order completion rejection. Retained plans
+exercise commit rejection with a full window or pending feedback barrier. Rejected
+operations preserve the test's observed state.
+
+## Response ownership
+
+`ResponseLifecycle.tla` checks three reusable response cells, two host admission
+permits, and one- or two-choice generation groups. Each response has independent
+producer and reader owners, a bounded event queue, publication and consumption
+counts, cancellation, and a terminal marker. A group retains its entire permit
+reservation while any producer or reader in that group survives. Producer
+retirement and reader release are separate actions; reading an event does not
+release admission. Cells and group reservations can be reused without an
+admission-count cutoff.
+
+The invariants independently derive required admission from the owner sets and
+compare it with observed semaphore availability. They also require event
+conservation while a reader survives, bounded total retained events, and
+cancellation of a producer whose reader was dropped. A live reader can also set
+cancellation while retaining its queued events and admission reservation, then
+receive a terminal event. The producer contract allows two nonterminal events
+and one terminal event per response, with queue capacity five. It does not prove
+the scheduler's output-limit arithmetic, payload byte sizes, or Tokio's internal
+queue implementation.
+
+`server::runtime::phase_tests::response_lifecycle_tests::native_responses_match_lifecycle_model`
+replays operation sequences through depth ten against production
+`ModelRuntime::generate_many`, `Incoming::emit` and `fail`, native event receivers,
+`Generation::cancel`, and the `Incoming` and `Generation` destructors. It observes
+semaphore permits, actual producer/reader ownership, and queue lengths. A
+28-integer projection contains available permits, three group reservation sizes,
+and each cell's group, producer, reader, publication, consumption, queue, terminal,
+and cancellation fields. All observed edges are checked against
+`ResponseLifecycle.AllowedEdge`.
+Equivalent projected states are pruned; this is bounded conformance, not
+exhaustive exploration of all Rust state. Repeated grouped admission and release
+also exercises reuse of the same runtime.
+
+The runner separately drives worker completion through synthetic completion
+records to check that unread output releases model slots while retaining host
+admission, including a reasoning continuation. An HTTP test checks all four
+streaming protocols while terminal frames retain ingress admission after native
+generation handles have been released. These checks exercise the production
+host paths without a GPU. HTTP encoder state is outside the TLA+ projection.
+The non-streaming JSON path releases admission before its serialized body is
+consumed. The response ownership model does not cover that path.
+
+Response mutations remove either producer or reader permit ownership, undercount
+a generation group's admission, shrink the queue below its promised budget, and
+release a model reservation when only its producer has retired. Each fault must
+fail the corresponding Rust assertion or TLA+ admission invariant.
+
+## Rank coordination
+
+`RankProtocol.tla` checks two submissions, three graph identities (`0 = Decode`,
+`1 = Prefill`, `2 = TerminalPrefill`), and three ranks.
+Readiness is tracked for both peers; completion is tracked for every rank.
+Preparing frames occupy execution-window slots. A second reservation requires
+the preceding frame to be committed and non-blocking (`barrier = 0`).
+Feedback-dependent frames (`barrier = 1`, including all `TerminalPrefill`
+frames) either occupy the window exclusively or chain in queue slot 2 behind a
+committed non-blocking `Prefill` frame (`graph = 1, barrier = 0`) when the
+trailing frame is itself `Prefill` or `TerminalPrefill`. Queue removal requires
+every rank's completion for the oldest frame.
+
+The Rust tests call the private helpers in
+`helios/src/execution/threaded/protocol.rs` shared by
+`TensorParallelExecutor` (`helios/src/execution/parallel.rs`) and
+`ThreadedExecutor` (`helios/src/execution/threaded.rs`).
+The 15-integer projection contains submission/removal counts and each pending
+frame's fence, graph, barrier, readiness mask, commitment marker, and completion
+mask. TLC checks observed helper transitions against `RankProtocol.AllowedEdge`.
+
+`DispatchRing.tla` checks `ThreadedExecutor`'s two-slot lock-free `DispatchRing`
+across three ranks (rank zero plus two peers) and three epochs, covering
+two-deep pipelining, explicit post-commit local CUDA launch (`LaunchingLocal`),
+backpressure cancellation, parity-slot reuse while an earlier committed frame
+remains in flight, peer validation failure during a pipelined second step,
+post-commit local submission failure, and in-flight drain before close.
+Invariants require every-peer readiness before commit (`CommitRequiresEveryPeer`),
+peer `Commit` publication before rank-zero local CUDA launch
+(`CommitBeforeLocalLaunch`), conflict-free parity-slot reuse (`SlotReuseSafe`),
+observation of committed decisions before drain (`NoStrandedCollective`),
+draining in-flight GPU work before peer close (`NoAbandonedInFlightWork`), and
+bounded ordered execution windows (`WindowAndOrder`).
+
+`execution::threaded::tests::dispatch_ring_matches_model_edges` drives both live
+multi-thread runs of the production `coordinate_step` orchestrator (including a
+blocking cross-rank collective barrier across all 18 model actions) and the
+complete reachable state graph of the `DispatchRing` atomics and
+`drain_outstanding_frames` helper across two peers and three epochs, emitting an
+18-integer projection checked against `DispatchRing.AllowedEdge`. Both TLA+ model mutations, a synthetic observed-edge
+`SlotReuseSafe` violation check, and Rust source mutations in `check.py --mutations`
+verify that checking `drain` before `decision`, abandoning in-flight work on drain,
+accepting partial peer readiness, checking peer acks before `peer_exited`, committing
+without re-checking `peer_exited`, or calling rank-zero local submission before
+publishing peer `Commit` is caught immediately.
+
+The commitment transition represents the marker set after successful peer
+dispatch and local submission. CPU exploration checks its eligibility predicate;
+it does not execute the CUDA calls around that marker. Peer completion insertion
+requires the peer's oldest missing fence and matching graph. Rank-zero insertion
+finds a frame by fence, and duplicate insertion returns an error without
+overwriting the stored completion. CUDA's local completion ordering and
+identity remain external to these helper checks.
+
+Queue removal happens before completion agreement and timing merging. The model's
+removed fence represents bookkeeping removal, not successful publication to the
+scheduler. Tests exercise a rejected agreement after removal.
+
+`RankDispatch.tla` separately models three ordered peer sends, local submission,
+independent rank completion, failure, publication, and release. A peer may finish
+after receiving its commit while another peer has not received one. Failed
+dispatch retains ownership even when accepted peers finish later. Successful
+release assumes the runtime's external drain contract.
+Failure can also follow local enqueue; a failed submission does not imply that
+rank zero queued no work.
+
+The concrete channel tests call the production `dispatch_commit` and
+`commit_and_launch` helpers with three real `mpsc` receivers. They check success
+and disconnection at every send position, including the exact accepted prefix,
+propagated error, absence of later sends or local launch on peer failure, and
+that peer `Commit` dispatch completes before rank-zero local submission enters a
+blocking cross-rank collective barrier. The Rust mutation check in
+`check.py --mutations` additionally mutates `commit_and_launch` to run local
+submission before `dispatch_commit` and verifies the failure. These are
+channel-contract tests; the dispatch model is not a refinement proof of the
+complete executor.
+
+## Prefix-checkpoint ownership
+
+`CacheOwnership.tla` explores its complete finite graph with three one-time
+checkpoint identities, fences zero through two, binary direct pins, and a
+three-checkpoint chain or branch. Actions publish, pin, unpin, mark used, cancel
+pending publication, compact or evict, advance completion, and publish a duplicate.
+Invariants require immutable descendant page chains, disjoint owned pages,
+inherited read fences, retirement retention, and completion-gated reclamation.
+
+`cache::lifecycle_tests::bounded_cache_ownership_matches_tla` calls the production
+`PrefixCheckpointCache` methods through depth ten. Successor branches copy every
+cache field before calling an operation. The visited key includes the projection
+and relative retention order. The 29-integer projection contains completed fence,
+publication count, three original-page read fences, and eight fields per node
+(status, parent, original parent, page mask, readiness fence, last-use fence,
+direct pins, retirement fence). All observed edges are checked against
+`CacheOwnership.AllowedEdge` in batches of at most 2,000 to bound TLC parser memory.
+
+Rust assertions additionally check ordered page chains, cumulative pins,
+transactional rejection, duplicate-publication caller ownership, and unique
+returned resources. A separate test compares `reclaimable_if_pinned` with actual
+pinning and eviction in 36 chain, branch, readiness, and pin configurations.
+Victim selection is abstracted to any eligible victim; the model does not prove
+demand/role retention ranking or identity/resource reuse.
+
+The scheduler alias test independently covers all 225 pairs of contiguous ranges
+within four pages, reservation budgets zero through five, both release orders,
+and reacquisition. It checks actual snapshot reservation/release against
+per-page owner counts, free sets, backing-page statistics, and retained page
+budgets. It does not exercise physical CUDA memory aliasing.
+
+## Checkpoint destination reservations
+
+`CheckpointReservation.tla` checks two requests, three snapshot rows, and submission
+fences zero through three. Each row is free, an unused anchor guard, an armed capture
+destination, an in-flight copy, a published checkpoint, a retired destination, or
+mandatory execution storage. Each live request also tracks whether a non-terminal
+prefill chunk left trailing continuation state deferred (`deferred`). A request may
+hold one guard while an earlier extra capture owns another row. Mandatory allocation
+can revoke a guard; it cannot reclaim an armed or copying destination before
+completion. Cancellation immediately releases unused guards, clears deferred status,
+and retains outstanding destinations through their final fence. Publication requires
+copy completion, and deferred requests cannot hold a completed armed capture, start
+a checkpoint copy, or reserve a terminal snapshot until a terminal prefill completes
+and clears `deferred` (`DeferredHasNoReadyCapture`). Submitted and completed fences do
+not wrap, and rows can be reused within those bounds.
+
+`scheduler::checkpoint_lifecycle_tests` calls the production scheduler's planning,
+commit, completion, and cancellation methods. It cancels an anchor capture during
+its producing submission, while waiting to copy, during its copy submission, and
+after publication. The tests check release after the relevant fence and published
+checkpoint survival after cancellation. A separate guard test checks oldest-first
+revocation and overlapping backing aliases through the production allocator and
+revocation helper. Guard setup in that test assigns allocated rows directly to
+live requests; it does not exercise optional-cut selection.
+`terminal_reservations_match_lifecycle_model` additionally checks ordinary
+terminal allocation (`allocate_terminal_capture` across spare-row reservation,
+protected-anchor refusal, aged-anchor reaping, large-gain anchor eviction, and
+non-root endpoint replacement) alongside early finish and preemption (including
+protected-anchor refusal) against `TerminalDestination` in
+`CheckpointReservation.tla`, projecting `request.terminal_snapshot` and
+`cache.pending_retirement()` directly without overwriting observed states.
+`deferred_prefill_reservations_match_lifecycle_model` checks non-terminal prefill
+deferral, refused terminal capture while deferred, forced `TerminalPrefill` at a
+small boundary cut, deferred clearing on completion, and subsequent boundary
+publication.
+`check.py --mutations` verifies that removing the protected-token budget check
+in `helios/src/cache.rs`, replacing `retain_snapshot`'s atomic `immediate = true`
+quote with an `immediate = false` eviction loop, or bypassing the `deferred_prefill`
+guard fails this suite.
+
+In an idle worktree, add `--mutations` to verify deliberate model and Rust guard faults (retirement fencing, generation checks, unconfirmed drain, rank readiness/completion/commit ordering, `DispatchRing` `drain`-before-`decision`/`peer_exited`, protected-token budget & atomic `retain_snapshot` quote, `deferred_prefill` guard, seven packed-prefill guards covering image-lane rejection / aggregate token cap / non-terminal classification / sequential `SnapshotQuotePool` / cumulative `wait_snapshots` Anchor wait / simulated victim eviction / aliased backing pages, inherited cache fences, offload aggregation, speculative pending bounds, full-lane page reservation, and response producer/reader permit ownership). The runner mutates Rust source, requires behavioral failure, restores source, and reruns the clean conformance suite.
+
+## TLA+ models and Rust conformance
+
+Each model is checked exhaustively by TLC under its `.cfg` bounds, and a Rust test drives the corresponding production entry points, emits integer state projections for observed edges, and checks every observed edge with TLC against the model's `AllowedEdge` relation and invariants (see `verification/helios-lifecycle/*.{tla,cfg}` and `check.py` for exact bounds and integer projection layouts):
+
+The Rust fixture drives `RequestScheduler::plan`, `commit`, and `complete` across
+one/two lanes, widths one through eight plus nine and sixteen, page sizes
+64/128/256, and selected batch/draft/packed geometries and acceptance sequences.
+Its six-vector projection
+contains geometry, each lane's consumed/generated/scheduled positions and page
+count, both queued lane ceilings, and submission/completion counters. Observed
+commit/completion edges use the model's arithmetic relations.
+Widths through eight use completion capacity eight; widths nine and sixteen
+use completion capacity sixteen. Completion records and confidence sidecars
+follow those declared capacities.
+
+Separate direct tests reject malformed lane records and aggregate physical
+overruns without partial mutation. They also check terminal no-op feedback,
+cancellation, deferred page ownership, slot reuse, and stale generations while
+speculative work is queued. Those lifecycle cases are outside this arithmetic
+model. GPU draft/KV contents, arbitrary acceptance distributions, and progress
+are outside these checks.
+
+## Offload transfer aggregation
+
+`OffloadTransfer.tla` checks two transfer keys and two/three ranks. Every accepted
+subset is permitted, including a zero-acceptance rejection. Rank replies occur
+once per accepted job in rank FIFO order, with every success/error assignment
+and cross-rank interleaving. Pending ownership and outstanding rank counts must
+remain until all accepted ranks reply. Exactly one aggregate then reports the
+first error and sum of completed bytes.
+
+`offload::transfer::lifecycle_tests::offload_transfers_match_model` calls production
+`Transfers::submit`, `absorb`, and `poll`. Real channels inject full/disconnected
+offers and rank replies; parked threads satisfy the worker-liveness check. Both
+same-job/different-window and different-job/same-window keys are covered. Its
+16-integer projection contains each key's accepted/replied masks, pending marker,
+aggregate count, error and bytes, followed by rank outstanding counts and active
+rank count. Duplicate in-flight submission and empty polling are checked too.
+CUDA copies, physical slab ownership, worker channel lifetimes, shutdown drain,
+and scheduler cancellation require their separate contracts and execution tests.
+
+## Copy Engine gate
+
+`CopyEngineGate.tla` checks `CopyEngineGate` (`helios/src/offload/copy_gate.rs`)
+with `MaxPeers = 2`, `MaxOffload = 2`, `MaxUrgentStreak = 2`,
+`MaxBackgroundStreak = 4`, and `MaxBgDeferrals = 2`. The shipped
+`MAX_PEER_STREAK_BACKGROUND = 64` cadence (`MAX_PEER_STREAK_URGENT = 4`,
+`MAX_URGENT_WAVES_BEFORE_BACKGROUND = 2`) and `4 MiB` gated background batch
+quantum are not model-checked; streak bounds are kept at `2` and `4` to keep
+exhaustive TLC checking tractable across the 2-frame pipelining window. Actions
+model immediate peer-copy entry, peer waiting, peer wakeup, peer wait timeout,
+peer exit (including independent urgent and background peer streaks with bounded
+deferral aging), immediate/waiting/waking/non-blocking offload entry across both
+`Urgent` (inbound H2D restore) and `Background` (opportunistic outbound D2H
+capture) priorities, offload exit (including peer-free background wave arming
+once urgent deferrals reach the limit), emergency unpin promotion
+(`ToggleBgUrgent`), terminal gate poisoning (`Poison` on post-commit submission
+failure or unconfirmed GPU drain), poisoned waiter aborts (`PeerAbortPoisoned`,
+`OffloadAbortPoisoned`), and poisoned admission rejection (`PoisonedReject`).
+
+Invariants enforce strict mutual exclusion between active peer-copy graphs and
+active offload Copy Engine batches (`MutualExclusion`), permanent exclusion of
+offload Copy Engine batches once `Poison` marks unconfirmed live peer graphs
+even after Rust `PeerGraphGuard` leases drop (`UnconfirmedPeerExcludesOffload`;
+`unconfirmedPeerLive` stays `FALSE` when `Poison` arrives while an offload batch
+is already active and `peerActive = 0`, matching the test-only ghost predicate in
+`State::poison`), zero armed waves once poisoned (`PoisonedHasNoWave`),
+drainability of every armed urgent or background offload wave
+(`OffloadWaveDrainable`: `UrgentTurn` implies `~poisoned`,
+`0 < waveRemaining <= urgentWaiting`, and `peerActive = 0`; `BackgroundTurn`
+implies `~poisoned`, `0 < waveRemaining <= bgWaiting`, and `peerActive = 0`;
+`PeerTurn` implies `waveRemaining = 0`), zero idle streak/deferral counters when
+the matching waiter count is zero (`TypeOK`), and deadlock freedom whenever
+either side is waiting (`ProgressAvailable`).
+
+`offload::copy_gate::tests::copy_engine_gate_matches_model` explores the
+bounded reachable state graph through the production `CopyEngineGate` transition
+helpers, `should_yield_to_offload()`, `try_enter_offload_batch()`,
+`set_background_urgent()`, and `poison()`, emitting a 14-integer projection
+(`peerActive`, `peerWaiting`, `urgentActive`, `bgActive`, `urgentWaiting`,
+`bgWaiting`, `bgUrgent`, saturated `urgentPeerStreak`, saturated `bgPeerStreak`,
+saturated `bgDeferrals`, `turn`, `waveRemaining`, `poisoned`,
+`unconfirmedPeerLive`) checked against `CopyEngineGate.AllowedEdge`. TLA+
+mutations in `check.py --mutations` verify that removing mutual-exclusion
+checks, leaving an offload turn armed after draining the wave, starving armed
+urgent offload waves behind waiting peers, or allowing waiting offload batches
+to enter after `Poison` violates `MutualExclusion`, `OffloadWaveDrainable`,
+`ProgressAvailable`, and `UnconfirmedPeerExcludesOffload`. Coupled Rust
+mutations in `check.py --mutations` verify that resetting `background_peer_streak`
+on urgent waves, blocking aged-out background waves behind urgent waiters,
+omitting `CopyEngineGate::poison` on post-commit `submit_step` failure, or
+clearing leases on an unconfirmed `!shutdown.drained` close fails
+`offload::copy_gate::tests` and `execution::threaded::coordinator_tests`.
+
+## Asynchronous extent transfer scheduling
+
+`AsyncTransfer.tla` checks bounded asynchronous extent-transfer scheduling and
+drain ownership across five phases (`IDLE`, `RUNNING`, `DRAINING`, `STOPPED`,
+`FAILED_DRAIN`) with `MaxTotalIo = 2`, `MaxBgIo = 1`, `MaxTotalDma = 2`,
+`MaxBgDma = 1`, `MaxD2h = 1`, `BounceSlots = 2`, `MaxEpoch = 2`, and
+`MaxQueue = 2`.
+Invariants enforce no memory release while any storage I/O, H2D DMA, or D2H DMA
+is in flight (`NoUnmapWhileInflight`), permanent retention after failed drain
+(`FailedDrainRetainsResources`), zero in-flight work when stopped or paused back
+to idle (`StoppedHasZeroInflight`, `IdleHasZeroInflight`), bounded total, background, and D2H hardware
+concurrency (`BoundedHardwareDepth`), exact conservation of internal bounce
+slots across in-flight I/O, queued follow-on DMA, and in-flight DMA
+(`BounceSlotConservation`), bounded aggregate background bounce-slot residency
+across in-flight I/O, queued background DMA, and in-flight background DMA so
+demand reads retain reserved bounce capacity (`BgBounceBounded`), drained queues
+once shutdown begins (`DrainingHasEmptyQueues`), retained in-flight and bounce
+ownership after partial CUDA H2D or D2H submission faults until confirmed
+hardware drain (`FaultedDmaRetainsOwnership`), bounded unflushed storage SQE
+counts (`UnflushedIoBounded`), and suppression of host error-sentinel writes for
+faulted H2D or D2H DMAs whose completion slot was already signaled by hardware
+(`HwSignaledFaultedSafe`).
+
+`async_transfer::lifecycle_tests::async_transfer_scheduler_matches_lifecycle_model`
+drives production `TransferScheduler` transitions (`start`, `enqueue`,
+`cancel_epoch`, `dispatch_io`, `mark_io_flushed`, `complete_io`, `dispatch_dma`,
+`complete_dma`, `mark_dma_faulted`, `dispatch_d2h`, `complete_d2h`,
+`mark_d2h_faulted`, `begin_drain`, `finish_drain`, `finish_pause`, `fail_drain`)
+across priority preemption, epoch cancellation, partial and full SQE flushes,
+unflushed-completion rejection, fused bounce-staged transfers, partial-DMA and
+D2H fault retention, hardware-signaled vs. host-signaled faulted DMA notices,
+confirmed resumable pause (`DRAINING -> IDLE -> RUNNING`), and confirmed vs. failed drain. Its 23-integer projection carries the phase,
+active epoch, queued I/O and DMA counts, demand/background in-flight I/O and
+DMA counts, bounce-slot partition, release predicate, faulted in-flight DMA
+count, unflushed I/O count, hardware-signaled faulted DMA count, queued,
+in-flight, faulted, and hardware-signaled faulted D2H counts, and background
+bounce-slot residency across in-flight I/O, queued DMA, and in-flight DMA. Linux `io_uring`
+submission, CUDA Copy Engine ordering, `cuStreamWriteValue64` completion
+signaling, and pinned host memory registration require their separate CUDA
+integration tests.
+
+## Assumptions and limits
+
+- Scheduler methods are serialized by one worker; the executor must supply ordered aggregate completion fences and truthful drain confirmation. These checks verify how host bookkeeping consumes those signals, not CUDA stream/kernel ordering, inactive-row GPU writes, physical memory aliasing, or live multi-GPU collectives.
+- `RankProtocol` and `DispatchRing` verify extracted helpers, lock-free atomics, and host drain; `poll_ranks`, `rank_loop`, poison teardown, `close` against CUDA, and `execution/parallel.rs`'s socket loop require their own execution tests.
+- Bounded Rust trace conformance prunes equivalent projected states and checks finite depths; it checks safety only (failed drain may retain resources indefinitely) and is not an unbounded refinement proof.
+- When covered Rust changes, review transitions, projections, bounds, and rejection assertions against the model; replay counterexamples against actual Rust before treating a violation as a runtime bug versus a modeling error. See [docs/verification.md](../../docs/verification.md) for check selection.
+
+## Sequential Rust proofs
+
+Install pinned Kani `0.68.0` (CBMC 6.11.0, `nightly-2026-08-21`):
+
+```sh
+cargo install --locked kani-verifier --version 0.68.0
+cargo kani setup
+```
+
+Run all Kani proofs (matches `.github/workflows/formal-verification.yml`; `--features runtime-core` is required to include `core::schema::kani_proofs`) and the accompanying manifest-lookup diagnostic test:
+
+```sh
+cargo kani --manifest-path helios/Cargo.toml --features runtime-core --lib
+cargo test --locked --manifest-path helios/Cargo.toml --lib \
+  model::contract::tests::state_view_validation_resolves_buffers_and_preserves_storage_errors -- --exact
+```
+
+Harnesses live behind `#[cfg(kani)]` beside the production code they prove (enumerate exact proof functions with `git grep '#\[kani::proof\]' helios/src/`):
+
+- `helios/src/async_transfer/kani_proofs.rs` (6 harnesses): control layout, extent entries, `resolve_pool_bytes`, `validate_command`, and host-RAM-aware bounce-pool bounds (including the 16 GiB threshold) against `u128` oracles.
+- `helios/src/core/schema.rs` (`core::schema::kani_proofs`, 9 harnesses, requires `--features runtime-core`): `align_up_product`, `validate_strided_source`, `checked_strided_span`, 2D/3D `validate_strided_field`, and periodic cluster collapse (`collapse_periodic_cluster`) disjointness/containment/interleaving proofs against `u128` oracles.
+- `helios/src/execution/transport/kani_proofs.rs`: completion-vector safety and reachability (lengths 0–16) plus 65-token / 63–64-draft signed copy-mask boundary.
+- `helios/src/model/kani_proofs.rs`: `model::validate_completion` soundness and completeness (lengths 0–16, `u32` vocab/cursor lag) against an `i128` oracle.
+- `helios/src/model/contract/kani_proofs.rs`: `StateView::contains`, `StateView::fits_storage` (all dtypes, empty/nonempty geometry via `u128` oracle; excludes manifest lookup covered by the `cargo test` above), and `core_parameter` validation/canonicalization.
+- `helios/src/output/tagged/kani_proofs.rs`: `partial_marker` ASCII oracle and UTF-8 char boundaries, `TaggedTools::eos_decision` (uses `mem::forget` on empty `Arc` fixture to isolate the borrowed method), and `select_candidate` up to the 1 MiB parser bound.
+
+Automatic safety, overflow, and unwinding checks remain enabled. Vector geometries above 16 (except the 65-token mask harness), cursor lags above `u32::MAX`, manifest lookup, allocation failures, resource destruction, concurrency, and GPU state are outside these proofs.
+
+## Mutation coverage with cargo-mutants
+
+Install `cargo-mutants` `27.1.0`. Run from the repository root with `TMPDIR="$PWD"` so the copied crate sits beside `eos/`, `selene/`, and `selene-manager/` (preserving relative dev/target dependency paths that `cargo-mutants` does not rewrite):
+
+```sh
+TMPDIR="$PWD" cargo mutants --manifest-path helios/Cargo.toml --no-config \
+  --file src/execution/threaded/protocol.rs \
+  --re '(ready_to_commit|pop_completed_front|dispatch_commit)' \
+  --test-tool cargo --test-workspace=false --gitignore=false --cap-lints=false \
+  --jobs 1 --jobserver-tasks 4 --build-timeout 300 --timeout 30 \
+  --output /tmp/flare-protocol-mutants --cargo-arg=--lib \
+  -- execution::threaded::protocol_tests::
+
+TMPDIR="$PWD" cargo mutants --manifest-path helios/Cargo.toml --no-config \
+  --file src/model/contract.rs --re 'StateView::fits_storage' \
+  --test-tool cargo --test-workspace=false --gitignore=false --cap-lints=false \
+  --jobs 1 --jobserver-tasks 4 --build-timeout 300 --timeout 30 \
+  --output /tmp/flare-storage-mutants --cargo-arg=--lib \
+  -- model::contract::tests::state_view_validation_resolves_buffers_and_preserves_storage_errors
+```
+
+Both selections expect zero surviving mutations (unviable mutations such as `Some(Default::default())` on `Pending` do not count as caught). Faults that `cargo-mutants` does not synthesize (such as `.all` -> `.any` or ignoring a failed commit send) are checked separately by `check.py --mutations`; strict-boundary `<` vs `<=` on `fits_storage` is also caught by Kani.

@@ -1,0 +1,1008 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""Prepare one checkpoint for native serving or runtime-core export."""
+
+import ipaddress
+import json
+import socket
+import sys
+import traceback
+from dataclasses import replace
+
+from ignition import planning
+from ignition.errors import CapacityError, FlareError, PreparationError, UsageError
+from ignition.parameters import OptionArity, explicit_flags_from_args
+
+from . import environment
+from .config import Configuration
+from .preparation import Host, derive, fetch, resolve_model, resolve_parameters, tuning_devices
+
+# Request bytes allowed per context token: JSON-escaped text (a \uXXXX escape takes six bytes per
+# UTF-16 unit) and message structure stay well within this for prompts that fill the context.
+_BODY_BYTES_PER_TOKEN = 32
+# Matches Helios's HTTP admission cap (`helios/src/server.rs`, `Server::start`).
+_MAX_BODY_BYTES = 256 << 20
+
+
+def _checkpoint_fabric(args):
+    if args.ranks < 2:
+        if args.transfer_streams is not None:
+            raise UsageError("--transfer-streams requires multiple host ranks")
+        return None
+    return dict(ring=args.roce_ring, chain=args.roce_chain,
+                streams=8 if args.transfer_streams is None else args.transfer_streams)
+
+
+def _address(host: str, port: int) -> str:
+    """Validate a listening address and confirm that nothing else holds it."""
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError as error:
+        raise UsageError(f"--host must be an IP address; got {host!r}") from error
+    family = socket.AF_INET6 if address.version == 6 else socket.AF_INET
+    try:
+        socket.create_server((host, port), family=family).close()
+    except OSError as error:
+        raise UsageError(f"cannot listen on {host} port {port}: {error.strerror or error}") from error
+    return f"[{host}]:{port}" if address.version == 6 else f"{host}:{port}"
+
+
+def _keep_reserve(plan, usage) -> None:
+    """Require that preparation left the configured reserve free on every GPU."""
+    free = min(rank.free_bytes for rank in usage)
+    if free < plan.reserve_bytes:
+        gib = 1 << 30
+        raise CapacityError(f"preparation left {free / gib:.1f} GiB free;\n"
+                            f"[memory] reserve requires {plan.reserve_bytes / gib:.1f} GiB.")
+
+
+_MAX_DEFAULT_FRONTEND_WORKERS = 256
+
+
+def _server_options(configuration, model, plan) -> dict:
+    """Derive native server settings independently of preparation's physical KV backing."""
+    recipe, checkpoint = plan.recipe, plan.checkpoint
+    return {
+        "model_id": model.model_id, "served_names": [recipe.served_name(checkpoint)],
+        "reserve_bytes": plan.reserve_bytes,
+        "api_key": configuration.get("server.api_key").value,
+        "queue_capacity": 4 * plan.concurrency,
+        "frontend_workers": min(plan.concurrency, _MAX_DEFAULT_FRONTEND_WORKERS),
+        "max_body_bytes": min(
+            _MAX_BODY_BYTES,
+            plan.max_images * recipe.image_bytes + plan.declared_context * _BODY_BYTES_PER_TOKEN,
+        ),
+        "context_hint": "context is limited by the checkpoint and available cache capacity",
+        "capacity_hint": "--max-concurrency sets the request limit; a lower [memory] reserve leaves more KV pages",
+        **({"decode_weight_bytes": checkpoint.decode_weight_bytes} if checkpoint.decode_weight_bytes > 0 else {}),
+    }
+
+
+def _exhausted(error, plan) -> CapacityError | None:
+    """Describe a preparation that ran out of GPU memory, or return None for any other failure."""
+    torch = sys.modules.get("torch")
+    if torch is None or not isinstance(error, torch.OutOfMemoryError):
+        return None
+    relief = ["fewer concurrent requests", "more GPUs"]
+    if plan.speculation is not None:
+        relief.insert(1, "--no-mtp")
+    return CapacityError(
+        f"preparation ran out of GPU memory: {str(error).split(' Including non-PyTorch memory')[0]}\n"
+        f"{', '.join(relief[:-1]).capitalize()}, or {relief[-1]} need less memory.")
+
+
+def _publisher(configuration, args, model=None, hub_cache=None):
+    """The signing publisher; with `model`, carrying the license its cached model card declares."""
+    from ignition.preparation.protection import Publisher
+    values = configuration.values.get("publishing", {})
+    try:
+        if not any(key in values for key in ("signing_key", "namespace", "official_source")) and not args.official_source:
+            from ignition.development import publisher
+            signer = publisher(configuration)
+        else:
+            signer = Publisher.load(values["signing_key"], values["namespace"],
+                                    args.official_source or values["official_source"])
+    except (KeyError, ValueError, OSError) as error:
+        raise UsageError(f"publishing requires an Ed25519 signing_key, namespace, and official_source: {error}") from error
+    if model is None:
+        return signer
+    from ignition.preparation.model_card import model_license
+    from ignition.preparation.checkpoint import inspect_indexed_checkpoint
+    try:
+        assets = model.assets(hub_cache)
+        try:
+            metadata = inspect_indexed_checkpoint(assets).metadata_path
+        except FileNotFoundError:
+            metadata = assets
+        subpath = "" if model.checkpoint.overlay is None else model.checkpoint.overlay.assets_subdir
+        license = model_license(metadata,
+                                None if model.directory is not None else model.checkpoint.repository,
+                                model.checkpoint.revision,
+                                subpath=subpath)
+    except ValueError as error:
+        raise UsageError(str(error)) from error
+    return replace(signer, license=license)
+
+
+def _check_host_shape(args) -> None:
+    """Reject a host shape the rank count cannot form, before any model or GPU work."""
+    from ignition.planning import host_shape_error
+
+    error = host_shape_error(args.roce_ring, args.roce_chain, args.ranks if args.ranks > 1 else None)
+    if error:
+        raise UsageError(error)
+
+
+def _prepare_and_validate_manifest(model, plan) -> dict:
+    """Build and natively validate the export PreparationManifest before any GPU work."""
+    from ignition.preparation.rebuild_manifest import from_plan, validate_preparation_manifest
+
+    manifest = from_plan(model, plan)
+    try:
+        validate_preparation_manifest(manifest)
+    except ValueError as error:
+        raise UsageError(f"invalid export preparation manifest: {error}") from error
+    return manifest
+
+
+def _rewrite_export_argv(
+    tokens,
+    *,
+    arities,
+    strip_flags,
+    extra_args,
+    destination,
+) -> list[str]:
+    """Rewrite a parent `ignition export` argv for one standalone child deployment."""
+    strip = frozenset(strip_flags) | {"--_export-destination"}
+    out: list[str] = []
+    i = 0
+    n = len(tokens)
+    after_double_dash = False
+    while i < n:
+        tok = tokens[i]
+        if after_double_dash:
+            out.append(tok)
+            i += 1
+            continue
+        if tok == "--":
+            after_double_dash = True
+            out.append(tok)
+            i += 1
+            continue
+        if tok.startswith("--"):
+            flag, eq, _ = tok.partition("=")
+            if flag in strip:
+                arity = arities.get(flag)
+                if eq:
+                    i += 1
+                elif arity is not None and arity.min_args == 1:
+                    i += 2 if i + 1 < n else 1
+                elif arity is not None and arity.max_args == 1 and arity.optional_choices is not None:
+                    if i + 1 < n and not tokens[i + 1].startswith("-") and tokens[i + 1] in arity.optional_choices:
+                        i += 2
+                    else:
+                        i += 1
+                else:
+                    i += 1
+                continue
+        out.append(tok)
+        i += 1
+    out.extend(extra_args)
+    out.extend(["--_export-destination", str(destination)])
+    return out
+
+
+def _child_command(child_argv: list[str]) -> list[str]:
+    import os
+    from pathlib import Path
+
+    argv0 = sys.argv[0] if sys.argv else ""
+    if argv0 and Path(argv0).is_file() and os.access(argv0, os.X_OK):
+        return [argv0, *child_argv]
+    main_mod = sys.modules.get("__main__")
+    spec = getattr(main_mod, "__spec__", None)
+    if spec is not None and getattr(spec, "name", None):
+        return [sys.executable, "-m", spec.name, *child_argv]
+    return [sys.executable, argv0, *child_argv]
+
+
+def _run_unified_child(cmd: list[str], *, label: str) -> None:
+    import subprocess
+
+    proc = subprocess.run(cmd, stdout=sys.stderr, check=False)
+    if proc.returncode != 0:
+        raise PreparationError(f"{label} deployment export failed with exit code {proc.returncode}")
+
+
+def _parse_tp_sizes(raw: str | None) -> tuple[int, ...]:
+    """Parse `--tp N[,N...]` into sorted unique positive tensor-parallel sizes."""
+    if raw is None:
+        return ()
+    tokens = [part.strip() for part in str(raw).split(",")]
+    if not tokens or any(not tok for tok in tokens):
+        raise UsageError("--tp requires comma-separated positive integers, e.g. --tp 1,2,4")
+    sizes: list[int] = []
+    seen: set[int] = set()
+    for tok in tokens:
+        try:
+            value = int(tok)
+        except ValueError as error:
+            raise UsageError(f"invalid --tp entry {tok!r}; expected a positive integer") from error
+        if value <= 0:
+            raise UsageError(f"--tp values must be positive integers; got {value}")
+        if value in seen:
+            raise UsageError(f"duplicate tensor-parallel size {value} in --tp")
+        seen.add(value)
+        sizes.append(value)
+    return tuple(sorted(sizes))
+
+
+def _format_binary_bytes(nbytes: int) -> str:
+    if nbytes >= (1 << 30):
+        return f"{nbytes / (1 << 30):.2f} GiB"
+    if nbytes >= (1 << 20):
+        return f"{nbytes / (1 << 20):.2f} MiB"
+    if nbytes >= (1 << 10):
+        return f"{nbytes / (1 << 10):.1f} KiB"
+    return f"{nbytes} B"
+
+
+def _normalize_plan_entries(specs):
+    from ignition.parameters import UnifiedExportPlanEntry
+
+    normalized = []
+    for item in specs:
+        if isinstance(item, UnifiedExportPlanEntry):
+            normalized.append(item)
+        else:
+            label, child_params, strip_flags, extra_args = item
+            normalized.append(
+                UnifiedExportPlanEntry(
+                    label=label,
+                    parameters=child_params,
+                    strip_flags=tuple(strip_flags),
+                    extra_args=tuple(extra_args),
+                    optional_on_capacity_error=False,
+                )
+            )
+    return tuple(normalized)
+
+
+def _export_unified(
+    args,
+    configuration: Configuration,
+    model,
+    plan_specs,
+    *,
+    cache,
+    repository: str | None,
+    parameters=None,
+    context=None,
+    tp_sizes: tuple[int, ...] = (),
+    runner=_run_unified_child,
+) -> int:
+    import math
+    import shutil
+    import tempfile
+    from pathlib import Path
+    from ignition import development
+    from ignition.parameters import UnifiedExportPlanEntry
+    from ignition.preparation.core_snapshot import payload_assemble_lcm, payload_convert_cache
+    from ignition.progress import StartupProgress, phase
+    from .publishing import _public_profiles
+
+    if args.ranks > 1:
+        raise UsageError(
+            "unified multi-deployment export is supported on single-host exports"
+        )
+    if getattr(args, "no_weights", False):
+        raise UsageError("--no-weights cannot accompany unified multi-deployment export")
+    if getattr(args, "reuse_weights", False):
+        raise UsageError("--reuse-weights cannot accompany unified multi-deployment export")
+
+    progress = StartupProgress()
+    hub_cache = configuration.directory("hub_cache")
+    host = Host.discover()
+    explicit = explicit_flags_from_args(args)
+    multi_tp = len(tp_sizes) > 1
+    tp_lcm_shards = math.lcm(*tp_sizes) if tp_sizes else None
+    child_lcm_shards = math.lcm(*tp_sizes) if tp_sizes else 1
+
+    if tp_sizes:
+        max_tp = max(tp_sizes)
+        if args.gpus:
+            gpu_pool = planning.parse_gpus(args.gpus)
+            if len(gpu_pool) < max_tp:
+                raise UsageError(
+                    f"--gpus {args.gpus!r} provides {len(gpu_pool)} GPU(s), fewer than max --tp {max_tp}"
+                )
+        else:
+            if len(host.gpus) < max_tp:
+                raise CapacityError(
+                    f"host has {len(host.gpus)} visible GPU(s), fewer than max --tp {max_tp}"
+                )
+            gpu_pool = tuple(range(max_tp))
+    else:
+        gpu_pool = ()
+
+    def _entries_for_tp(tp: int | None, staging_dir: Path | None):
+        if parameters is not None and context is not None:
+            tp_ctx = replace(
+                context,
+                world_size=tp if tp is not None else context.world_size,
+                lcm_shards=tp_lcm_shards,
+            )
+            entries = parameters.unified_export_entries(
+                tp_ctx,
+                kernel_cache=configuration.directory("kernel_cache"),
+                staging_dir=staging_dir,
+            )
+            if entries is not None:
+                return entries
+        if tp is None and plan_specs is not None:
+            return _normalize_plan_entries(plan_specs)
+        assert tp is not None
+        return (
+            UnifiedExportPlanEntry(
+                label=f"tp{tp}",
+                parameters=parameters,
+                strip_flags=(),
+                extra_args=(),
+                optional_on_capacity_error=False,
+            ),
+        )
+
+    # Validate every surviving child deployment's GPU memory plan up front before running preparation.
+    planned_jobs: list[tuple[str, int | None, str | None, UnifiedExportPlanEntry]] = []
+    skipped_messages: list[str] = []
+    with phase(progress, "Plan unified deployments") as stage:
+        iter_tps: tuple[int | None, ...] = tp_sizes if tp_sizes else (None,)
+        for tp in iter_tps:
+            tp_gpus_arg = ",".join(str(g) for g in gpu_pool[:tp]) if tp is not None else args.gpus
+            entries = _entries_for_tp(tp, None)
+            if not entries:
+                raise UsageError(
+                    f"no export variants declared for tensor-parallel size {tp}"
+                    if tp is not None
+                    else "no export variants declared for unified export"
+                )
+            surviving = 0
+            last_error: FlareError | None = None
+            for entry in entries:
+                job_label = f"tp{tp}-{entry.label}" if (multi_tp and not entry.label.startswith(f"tp{tp}")) else entry.label
+                try:
+                    derive(
+                        configuration,
+                        model,
+                        host,
+                        gpus=tp_gpus_arg,
+                        parameters=entry.parameters,
+                        tuning_gpus=None if multi_tp else args.tuning_gpus,
+                        explicit_flags=explicit,
+                        lcm_shards=child_lcm_shards,
+                    )
+                except (CapacityError, UsageError) as error:
+                    if entry.optional_on_capacity_error:
+                        skipped_messages.append(f"Skipping {job_label}: {error}")
+                        last_error = error
+                        continue
+                    raise
+                planned_jobs.append((job_label, tp, tp_gpus_arg, entry))
+                surviving += 1
+            if surviving == 0:
+                if last_error is not None:
+                    raise last_error
+                raise UsageError(
+                    f"no export variants survived planning for tensor-parallel size {tp}"
+                    if tp is not None
+                    else "no export variants survived planning for unified export"
+                )
+        stage.update(" + ".join(job[0] for job in planned_jobs))
+
+    for message in skipped_messages:
+        print(message, file=sys.stderr)
+
+    if not model.cached(hub_cache):
+        if model.directory is not None:
+            raise UsageError(f"{model.directory} lacks tensor files named by its safetensors index")
+        with phase(progress, "Download checkpoint"):
+            fetch(model, hub_cache, progress_bars=False)
+            model.verify(hub_cache, complete=True)
+
+    publisher = _publisher(configuration, args, model, hub_cache)
+    if publisher.development:
+        development.profile(configuration, publisher)
+
+    staging_parent = configuration.directory("export_staging") or cache
+    staging_parent.mkdir(parents=True, exist_ok=True)
+    raw_argv = getattr(args, "_raw_argv", None)
+    if not raw_argv:
+        raise UsageError("unified export requires CLI argv tokens")
+    arities = dict(getattr(args, "_option_arities", {}))
+    arities.setdefault("--tp", OptionArity(1, 1))
+    arities.setdefault("--fail-on-divergence", OptionArity(0, 0))
+    arities.setdefault("--gpus", OptionArity(1, 1))
+    arities.setdefault("--tuning-gpus", OptionArity(1, 1))
+    arities.setdefault("--_lcm-shards", OptionArity(1, 1))
+    arities.setdefault("--_lcm-atom-dir", OptionArity(1, 1))
+
+    work_dir = Path(tempfile.mkdtemp(prefix=".unified-export-", dir=staging_parent))
+    try:
+        atom_dir = work_dir / "atoms"
+        atom_dir.mkdir(parents=True, exist_ok=True)
+        # Re-resolve recipe variant specs with the actual shared staging directory.
+        entries_by_tp: dict[int | None, dict[str, UnifiedExportPlanEntry]] = {}
+        for tp in (tp_sizes if tp_sizes else (None,)):
+            entries_by_tp[tp] = {
+                entry.label: entry for entry in _entries_for_tp(tp, work_dir / "shared")
+            }
+        child_dirs: list[Path] = []
+        for idx, (job_label, tp, tp_gpus_arg, planned_entry) in enumerate(planned_jobs):
+            live_entry = entries_by_tp.get(tp, {}).get(planned_entry.label, planned_entry)
+            strip_flags = set(live_entry.strip_flags) | {
+                "--tp",
+                "--fail-on-divergence",
+                "--_lcm-shards",
+                "--_lcm-atom-dir",
+            }
+            extra_args = list(live_entry.extra_args)
+            if tp is not None and tp_gpus_arg is not None:
+                strip_flags.add("--gpus")
+                if multi_tp:
+                    strip_flags.add("--tuning-gpus")
+                extra_args.extend(["--gpus", tp_gpus_arg])
+            extra_args.extend(["--_lcm-shards", str(child_lcm_shards), "--_lcm-atom-dir", str(atom_dir)])
+            child_dir = work_dir / f"{idx:02d}-{job_label}"
+            child_argv = _rewrite_export_argv(
+                raw_argv,
+                arities=arities,
+                strip_flags=tuple(sorted(strip_flags)),
+                extra_args=tuple(extra_args),
+                destination=child_dir,
+            )
+            cmd = _child_command(child_argv)
+            with phase(progress, f"Export {job_label} deployment", live=False) as stage:
+                runner(cmd, label=job_label)
+                stage.update(job_label)
+            child_dirs.append(child_dir)
+
+        combined_dir = work_dir / "combined"
+        profiles = _public_profiles(args, configuration)
+        with phase(progress, "Assemble unified deployments", live=False) as stage:
+            combined = payload_assemble_lcm(
+                child_dirs,
+                combined_dir,
+                publisher=publisher,
+                profiles=profiles,
+                accepted=publisher.namespace,
+                target_accepted=publisher.namespace,
+                fail_on_divergence=getattr(args, "fail_on_divergence", False),
+            )
+            stage.update(f"{len(child_dirs)} deployments · {getattr(combined, 'payloads', 0)} payloads")
+
+        # Release child staging directories and raw atom blobs before cache installation;
+        # combined_dir retains hardlinks to all companions referenced by the assembled core.
+        for child_dir in child_dirs:
+            shutil.rmtree(child_dir, ignore_errors=True)
+        shutil.rmtree(atom_dir, ignore_errors=True)
+
+        with phase(progress, "Install unified core in cache", live=False) as stage:
+            installed = payload_convert_cache(
+                combined_dir,
+                cache,
+                profiles=profiles,
+                form="directory",
+                adopt_source=True,
+            )
+            stage.update(str(installed.entry_path))
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+    if hasattr(combined, "total_bytes"):
+        print(
+            f"Weight sharing: total {_format_binary_bytes(combined.total_bytes)} "
+            f"(shared {_format_binary_bytes(getattr(combined, 'shared_bytes', 0))}, "
+            f"lcm-shards {_format_binary_bytes(getattr(combined, 'shard_bytes', 0))}, "
+            f"per-tp {_format_binary_bytes(getattr(combined, 'per_tp_bytes', 0))})"
+        )
+        divergences = getattr(combined, "divergences", ()) or ()
+        if divergences:
+            print(f"Diverged views routed per-TP: {len(divergences)}")
+    print(f"Exported cache entry: {installed.entry_path}")
+    if repository:
+        print(f"Hugging Face target: {repository}")
+    return 0
+
+
+def export(args) -> int:
+    import math
+    from ignition.parameters import ParameterContext
+    from ignition.preparation.core_snapshot import export_options
+    from .publishing import validate_repository
+    configuration = Configuration.load(args.config)
+    _check_host_shape(args)
+    model = resolve_model(configuration, args.model)
+    repository = getattr(args, 'repo_id', None) or model.recipe.export_repository
+    if repository:
+        validate_repository(repository)
+    _checkpoint_fabric(args)
+    if args.ranks > 1 and args.tuning_gpus is not None:
+        raise UsageError("--tuning-gpus applies to local preparation; multi-host ranks retain their sharding")
+    cache = configuration.directory('core_cache')
+    destination = getattr(args, 'export_destination', None)
+    tp_sizes = _parse_tp_sizes(getattr(args, 'tp', None))
+    if destination is None:
+        tp_lcm_shards = math.lcm(*tp_sizes) if tp_sizes else None
+        parameters = resolve_parameters(
+            model, args, configuration, multi_host=(args.ranks > 1), lcm_shards=tp_lcm_shards,
+        )
+        context = ParameterContext(
+            recipe=model.recipe,
+            checkpoint=model.checkpoint,
+            root=parameters,
+            defaults=model.recipe.parameters,
+            lcm_shards=tp_lcm_shards,
+            explicit_flags=explicit_flags_from_args(args),
+            command="export",
+        )
+        unified_entries = parameters.unified_export_entries(
+            context, kernel_cache=configuration.directory('kernel_cache'),
+        )
+        if len(tp_sizes) > 1 or unified_entries is not None:
+            return _export_unified(
+                args, configuration, model, unified_entries,
+                cache=cache, repository=repository, parameters=parameters, context=context,
+                tp_sizes=tp_sizes,
+            )
+        if len(tp_sizes) == 1:
+            requested_tp = tp_sizes[0]
+            if args.gpus:
+                selected = planning.parse_gpus(args.gpus)
+                if len(selected) != requested_tp:
+                    raise UsageError(
+                        f"--tp {requested_tp} disagrees with --gpus {args.gpus!r} ({len(selected)} GPUs)"
+                    )
+            else:
+                args.gpus = ",".join(str(i) for i in range(requested_tp))
+    if getattr(args, 'no_weights', False) and not (cache / 'blobs').is_dir():
+        raise UsageError('--no-weights requires an existing blob cache; export or convert a core first')
+    weight_source = reuse_weights = None
+    if getattr(args, 'reuse_weights', False):
+        import flare_heliopause
+        from .publishing import _public_profiles
+
+        try:
+            weight_source = flare_heliopause.export_reuse_weights(
+                str(cache), model.model_id, json.dumps(_public_profiles(args, configuration)))
+            reuse_weights = json.loads(weight_source.metadata())
+        except (ValueError, OSError) as error:
+            raise UsageError(str(error)) from error
+    # Throwaway child exports under --_export-destination write directly to their
+    # destination without polluting core_cache blobs, models, or default refs.
+    export_cache = (
+        None
+        if destination is not None
+        and args.ranks == 1
+        and not getattr(args, 'no_weights', False)
+        and reuse_weights is None
+        else cache
+    )
+    with export_options(export_cache, no_weights=getattr(args, 'no_weights', False) or reuse_weights is not None,
+                        reuse_weights=reuse_weights,
+                        kernel_cache=configuration.directory('kernel_cache'),
+                        lcm_atom_dir=getattr(args, 'lcm_atom_dir', None),
+                        lcm_shards=getattr(args, 'lcm_shards', None)):
+        if args.ranks > 1:
+            code, result = _export_hosts(args)
+        elif destination is not None:
+            code, result = _prepare(args, destination=destination)
+        else:
+            code, result = _prepare(args)
+    if destination is not None:
+        print(f'Exported core: {destination}')
+        return code
+    print(f'Exported cache entry: {result.entry_path}')
+    if repository:
+        print(f'Hugging Face target: {repository}')
+    return code
+
+
+def _export_hosts(args):
+    """Prepare one rank per host and collect a shared core snapshot on rank zero."""
+    import uuid
+
+    from ignition.progress import phase
+    from ignition.preparation.host_ranks import HostRendezvous, local_topology, source_identity, topology_gpu
+
+    _check_host_shape(args)
+    if args.rendezvous is None:
+        raise UsageError("--ranks greater than one requires --rendezvous ADDRESS:PORT for the peer hosts")
+    progress = _serving_progress(args.verbose)
+    configuration = Configuration.load(args.config)
+    hub_cache = configuration.directory("hub_cache")
+    model = resolve_model(configuration, args.model)
+    if not model.cached(hub_cache):
+        raise UsageError(f"{model.checkpoint.alias} is not cached; a single-host export downloads it")
+    parameters = resolve_parameters(model, args, configuration, multi_host=True)
+    host = Host.discover()
+    selected = planning.parse_gpus(args.gpus or "0")
+    if len(selected) != 1 or selected[0] >= len(host.gpus):
+        raise UsageError("multi-host ranks each use one GPU; --gpus names this host's")
+    local = (host.gpus[selected[0]],)
+    rendezvous = HostRendezvous(args.rendezvous, args.ranks, identity=source_identity(),
+                                topology=local_topology(local[0]),
+                                checkpoint_fabric=_checkpoint_fabric(args),
+                                checkpoint_token_file=configuration.get("preparation.checkpoint_token_file").value,
+                                b12x_environment=model.recipe.b12x_environment)
+    with phase(progress, "Wait for tensor-parallel hosts") as stage:
+        topologies = rendezvous.accept(report=stage.update)
+    gpus = tuple(topology_gpu(topology, index) for index, topology in enumerate(topologies))
+    plan = planning.plan(
+        model.recipe,
+        model.checkpoint,
+        gpus,
+        selected=tuple(range(len(gpus))),
+        parameters=parameters,
+        reserve_bytes=configuration.reserve_bytes,
+        explicit_flags=explicit_flags_from_args(args),
+    )
+    plan = replace(plan, hub_cache=hub_cache)
+    _prepare_and_validate_manifest(model, plan)
+    environment.apply(configuration, local, plan.recipe.b12x_environment)
+    options = _server_options(configuration, model, plan)
+    options.pop("api_key")
+    print(json.dumps({"plan": plan.to_dict()}), file=sys.stderr, flush=True)
+    import flare_heliopause
+
+    signals = flare_heliopause.CliSignals()
+    signals.__enter__()
+    try:
+        import torch
+
+        from ignition.preparation.module_images import ModuleImages
+        from ignition.preparation.core_storage import CoreStorage
+
+        recorder = ModuleImages()
+        with recorder:
+            torch.cuda.set_device(0)
+            storage = CoreStorage(world=plan.world_size, local_ranks=1)
+            with storage:
+                prepared = model.recipe.prepare(
+                    model.snapshot(hub_cache), plan, compile_forwards=plan.parameters.compiled_forwards,
+                    kernel_cache=configuration.directory("kernel_cache"), progress=progress,
+                    retain_graphs=True, core_storage=storage, ranks=rendezvous)
+        with prepared:
+            with phase(progress, "Export native cores", live=False) as stage:
+                # Rebuild after recipe.prepare() so runtime-discovered manifest
+                # fields (e.g. ep_shadow_csf_*_record_capacity) are recorded.
+                options['preparation_manifest'] = _prepare_and_validate_manifest(model, plan)
+                result = prepared.export(None, options=options, export_id=uuid.uuid4().hex, images=recorder,
+                                         storage=storage, publisher=_publisher(configuration, args, model, hub_cache),
+                                         staging=configuration.directory("export_staging"),
+                                         progress=progress)
+                stage.update(f"{result.entry_path} ({plan.world_size} ranks)")
+        for region in storage.host_regions:
+            region.close()
+        return 0, result
+    finally:
+        signals.__exit__(None, None, None)
+
+
+def _prepare(args, *, destination=None):
+    from ignition.progress import StartupProgress, phase
+
+    class Progress(StartupProgress):
+        def __call__(self, message):
+            super().__call__(message)
+            if args.verbose:
+                self.console.print(f"  {message}", style="dim", highlight=False)
+
+    progress = Progress()
+    configuration = Configuration.load(args.config)
+    _publisher(configuration, args)
+    hub_cache = configuration.directory("hub_cache")
+    with phase(progress, "Resolve checkpoint") as stage:
+        model = resolve_model(configuration, args.model)
+        cached = model.cached(hub_cache)
+        stage.update(f"{model.checkpoint.alias} · {model.source} · {'cached' if cached else 'not cached'}")
+    with phase(progress, "Select GPUs") as stage:
+        parameters = resolve_parameters(model, args, configuration, multi_host=False)
+        host = Host.discover()
+        plan = derive(
+            configuration, model, host, gpus=args.gpus, parameters=parameters,
+            tuning_gpus=args.tuning_gpus, explicit_flags=explicit_flags_from_args(args),
+        )
+        indices = planning.format_gpus(gpu.index for gpu in plan.gpus)
+        # A caller's restriction changes which GPU each index names.
+        restricted = "" if host.restriction is None else f" of CUDA_VISIBLE_DEVICES={host.restriction}"
+        parts = [f"GPU{'s' if plan.world_size > 1 else ''} {indices}{restricted}"]
+        parts.extend(plan.parameters.status_parts(plan.parameter_context))
+        if plan.tuning_gpus:
+            parts.append("tuning GPUs " + planning.format_gpus(gpu.index for gpu in plan.tuning_gpus))
+        stage.update(" · ".join(parts))
+    _prepare_and_validate_manifest(model, plan)
+    if args.config is None and not configuration.exists:
+        configuration.write_initial(model.checkpoint.alias, plan.concurrency)
+    if not cached:
+        if model.directory is not None:
+            raise UsageError(f"{model.directory} lacks tensor files named by its safetensors index")
+        with phase(progress, "Download checkpoint"):
+            fetch(model, hub_cache, progress_bars=False)
+            model.verify(hub_cache, complete=True)
+
+    environment.apply(configuration, plan.gpus, plan.recipe.b12x_environment)
+    import flare_heliopause
+
+    # Preparation runs native CUDA work that cannot unwind; a signal ends the process at once.
+    signals = flare_heliopause.CliSignals()
+    signals.__enter__()
+    try:
+        try:
+            from ignition.preparation.module_images import ModuleImages
+            from ignition.preparation.tuning_replicas import prepare_recipe
+
+            recorder = ModuleImages()
+            preparation_options = {"retain_graphs": True}
+            with recorder:
+                import torch
+                from ignition.preparation.core_storage import CoreStorage
+
+                torch.cuda.set_device(0)
+                storage = CoreStorage(world=plan.world_size)
+                preparation_options["core_storage"] = storage
+                with storage:
+                    prepared = prepare_recipe(
+                        model.recipe.prepare,
+                        model.snapshot(hub_cache), plan, compile_forwards=plan.parameters.compiled_forwards,
+                        kernel_cache=configuration.directory("kernel_cache"), progress=progress,
+                        **preparation_options)
+        except FlareError:
+            raise
+        except MemoryError as error:
+            raise CapacityError(f"insufficient memory during model preparation: {error}") from error
+        except Exception as error:  # noqa: BLE001 - Every other preparation failure maps to one exit code.
+            if args.verbose:
+                traceback.print_exc()
+            raise (_exhausted(error, plan)
+                   or PreparationError(f"preparation failed: {type(error).__name__}: {error}")) from error
+        with prepared:
+            usage = model.recipe.usage(prepared)
+            _keep_reserve(plan, usage)
+            options = _server_options(configuration, model, plan)
+            from ignition.preparation.model_core import export_core
+
+            publisher = _publisher(configuration, args, model, hub_cache)
+            with phase(progress, "Export native core", live=False) as stage:
+                try:
+                    options.pop("api_key")
+                    # Rebuild after recipe.prepare() so runtime-discovered manifest
+                    # fields (e.g. ep_shadow_csf_*_record_capacity) are recorded.
+                    options['preparation_manifest'] = _prepare_and_validate_manifest(model, plan)
+                    result = export_core(prepared, recorder, storage, destination, options=options, publisher=publisher,
+                                         progress=progress, console=progress.console,
+                                         staging=configuration.directory("export_staging"))
+                except Exception as error:
+                    if args.verbose:
+                        traceback.print_exc()
+                    raise PreparationError(f"native core export failed: {error}") from error
+                stage.update(str(destination if destination is not None else result.entry_path))
+            return 0, result
+    finally:
+        signals.__exit__(None, None, None)
+
+
+def _serving_progress(verbose):
+    from ignition.progress import StartupProgress
+
+    class Progress(StartupProgress):
+        def __call__(self, message):
+            super().__call__(message)
+            if verbose:
+                self.console.print(f"  {message}", style="dim", highlight=False)
+
+    return Progress()
+
+
+def debug_serve(args) -> int:
+    """Prepare in this process for diagnostic HTTP requests, optionally across ranks.
+
+    Requires heliopause's qualification build, which embeds the HTTP server in Python. With
+    --direct, Ignition's diagnostic step loop serves instead, without Helios or that build.
+    Actual serving and comparisons against other runtimes use exported cores with flare run.
+    """
+    from ignition.progress import phase
+
+    _check_host_shape(args)
+    _checkpoint_fabric(args)
+    if args.ranks > 1 and args.tuning_gpus is not None:
+        raise UsageError("--tuning-gpus applies to local preparation; multi-host ranks retain their sharding")
+    if args.eager and not args.direct:
+        raise UsageError("--eager applies only to --direct execution")
+    if args.graph_times is not None and not args.direct:
+        raise UsageError("--graph-times applies only to --direct execution")
+    if args.eager and args.graph_times is not None and not args.graph_times.is_file():
+        raise UsageError(f"--graph-times {args.graph_times} does not exist; graph replay with --graph-times saves it")
+    if not args.direct:
+        requirement = ("ignition debug-serve requires Heliopause's qualification Cargo feature; rebuild ./heliopause "
+                       "with --config-settings 'build-args=--features=qualification'")
+        try:
+            import flare_heliopause
+        except ImportError as error:
+            raise UsageError(requirement) from error
+        if not hasattr(flare_heliopause, "Server"):
+            raise UsageError(requirement)
+    progress = _serving_progress(args.verbose)
+    configuration = Configuration.load(args.config)
+    hub_cache = configuration.directory("hub_cache")
+    model = resolve_model(configuration, args.model)
+    if not model.cached(hub_cache):
+        raise UsageError(f"{model.checkpoint.alias} is not cached; ignition export downloads it")
+    parameters = resolve_parameters(model, args, configuration, multi_host=(args.ranks > 1))
+    host = Host.discover()
+    bind = _address(configuration.get("server.host", args.host).value,
+                    configuration.get("server.port", args.port).value)
+    rendezvous = None
+    if args.ranks == 1:
+        gpus = host.gpus if args.gpus is None else tuple(host.gpus[i] for i in planning.parse_gpus(args.gpus))
+        local = gpus
+    else:
+        from ignition.preparation.host_ranks import HostRendezvous, local_topology, source_identity, topology_gpu
+
+        if args.rendezvous is None:
+            raise UsageError("--ranks greater than one requires --rendezvous ADDRESS:PORT for the peer hosts")
+        selected = planning.parse_gpus(args.gpus or "0")
+        if len(selected) != 1 or selected[0] >= len(host.gpus):
+            raise UsageError("multi-host ranks each use one GPU; --gpus names this host's")
+        local = (host.gpus[selected[0]],)
+        rendezvous = HostRendezvous(args.rendezvous, args.ranks, identity=source_identity(),
+                                    topology=local_topology(local[0]),
+                                    checkpoint_fabric=_checkpoint_fabric(args),
+                                    checkpoint_token_file=configuration.get("preparation.checkpoint_token_file").value,
+                                    b12x_environment=model.recipe.b12x_environment)
+        with phase(progress, "Wait for tensor-parallel hosts") as stage:
+            topologies = rendezvous.accept(report=stage.update)
+        gpus = tuple(topology_gpu(topology, index) for index, topology in enumerate(topologies))
+    plan = planning.plan(
+        model.recipe,
+        model.checkpoint,
+        gpus,
+        selected=None if args.ranks == 1 and args.gpus is None else tuple(range(len(gpus))),
+        parameters=parameters,
+        reserve_bytes=configuration.reserve_bytes,
+        cache_states=args.prefix_cache_states,
+        explicit_flags=explicit_flags_from_args(args),
+    )
+    plan = replace(plan, hub_cache=hub_cache)
+    if rendezvous is None:
+        plan = tuning_devices(plan, host, args.tuning_gpus)
+        local = plan.gpus
+    environment.apply(configuration, local, plan.recipe.b12x_environment)
+    options = _server_options(configuration, model, plan)
+    options["thinking_token_budget"] = configuration.get("server.thinking_token_budget").value
+    options["scheduler_checkpoint_extra_work_fraction"] = configuration.get("server.scheduler_checkpoint_extra_work_fraction").value
+    print(json.dumps({"plan": plan.to_dict()}), file=sys.stderr, flush=True)
+    preparation_options = {}
+    storage = None
+    if rendezvous is None:
+        import torch
+        from ignition.preparation.core_storage import CoreStorage
+
+        torch.cuda.set_device(0)
+        storage = CoreStorage(world=plan.world_size)
+        preparation_options["core_storage"] = storage
+    elif rendezvous is not None:
+        preparation_options["ranks"] = rendezvous
+    from contextlib import nullcontext
+    from ignition.preparation.tuning_replicas import prepare_recipe
+
+    with storage if storage is not None else nullcontext():
+        prepared = prepare_recipe(
+            model.recipe.prepare,
+            model.snapshot(hub_cache), plan, compile_forwards=plan.parameters.compiled_forwards,
+            kernel_cache=configuration.directory("kernel_cache"), progress=progress,
+            **preparation_options)
+    if plan.speculation is not None and plan.speculation.packed_verification:
+        local_model = prepared.model if hasattr(prepared, "model") else prepared
+        if not any(
+                signature.kind == "speculative" and signature.packed_token_capacity
+                for signature in local_model.signatures.values()):
+            prepared.close()
+            raise UsageError("this prepared recipe does not declare packed verification capacities")
+        if plan.speculation.draft_prefix_selection == "gpu" and not any(
+                signature.kind == "speculative" and signature.confidence_width > 0 for signature in local_model.signatures.values()):
+            prepared.close()
+            raise UsageError("this prepared recipe does not declare GPU prefix-selection rounds")
+    if args.direct:
+        from ignition.direct.server import serve_direct
+
+        code = serve_direct(prepared, bind=bind, eager=args.eager, verbose=args.verbose, graph_times=args.graph_times,
+                            served_names=(*options["served_names"], options["model_id"]))
+    else:
+        code = _serve_prepared(prepared, bind, options)
+    # Native replay has drained before core-backed host mappings are released.
+    if storage is not None:
+        for region in storage.host_regions:
+            region.close()
+    print("Stopped; every rank drained and released its resources.", flush=True)
+    return code
+
+
+def _diagnostic_options(prepared, options):
+    """Limit diagnostic admission to the physical backing retained by preparation."""
+    from ignition.components.capacity import request_capacity
+
+    model = getattr(prepared, "model", prepared)
+    rows, pages = model.buffers["memory_capacity"].cpu().tolist()
+    graphs = model.server_config["model_contract"]["graphs"]
+    execution_rows = request_capacity(model.max_active) * max(graph["state_rows_per_request"] for graph in graphs)
+    if rows <= execution_rows or pages <= 0:
+        raise PreparationError("diagnostic backing cannot hold the prepared request concurrency")
+    # Row zero is reserved. Export retains the declared capacities; only this
+    # diagnostic server is restricted to the backing that already exists.
+    snapshots = min(model.server_config["snapshots"], rows - 1 - execution_rows)
+    return {**options, "pages": min(model.server_config["pages"], pages), "snapshots": snapshots}
+
+
+def _serve_prepared(prepared, bind, options):
+    import signal
+
+    with prepared:
+        ranks = [{key: value for key, value in rank.items() if key != "tuning"}
+                 for rank in prepared.memory_report.get("ranks", (prepared.memory_report,))]
+        print(json.dumps({"memory": ranks}, default=str), file=sys.stderr, flush=True)
+        limited = _diagnostic_options(prepared, options)
+        print(json.dumps({"diagnostic_capacity": {key: limited[key] for key in ("pages", "snapshots")}}),
+              file=sys.stderr, flush=True)
+        server = prepared.start_server(bind=bind, options=limited)
+        print(f"Listening on {server.address}", flush=True)
+
+        def stop(signum, frame):
+            raise KeyboardInterrupt
+
+        previous = signal.signal(signal.SIGTERM, stop)
+        try:
+            while server.wait(1000):
+                pass
+            raise PreparationError("native HTTP server stopped unexpectedly")
+        except KeyboardInterrupt:
+            return 0
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+
+
+def join(args) -> int:
+    """Run one peer rank on this host for rank zero's rendezvous on another host."""
+    import time
+
+    from ignition.preparation.host_ranks import knock, local_topology, serve_peer, source_identity
+
+    started = time.monotonic()
+
+    def progress(message):
+        print(f"{time.monotonic() - started:8.1f}s rank {args.rank}: {message}", flush=True)
+
+    configuration = Configuration.load(args.config)
+    hub_cache = configuration.directory("hub_cache")
+    host = Host.discover()
+    if not 0 <= args.gpu < len(host.gpus):
+        raise UsageError(f"--gpu {args.gpu} names a GPU this host does not have")
+    gpu = host.gpus[args.gpu]
+    identity = source_identity()
+    control, executor, b12x_environment = knock(
+        args.rendezvous, args.rank, args.ranks, identity=identity,
+        topology=local_topology(gpu), report=progress)
+    try:
+        environment.apply(configuration, (gpu,), b12x_environment)
+    except BaseException:
+        control.close()
+        executor.close()
+        raise
+    serve_peer(control, executor, args.rank, args.ranks, hub_cache=hub_cache, progress=progress,
+               export_staging=configuration.directory("export_staging"), identity=identity,
+               core_cache=configuration.directory("core_cache"),
+               kernel_cache=configuration.directory("kernel_cache"),
+               checkpoint_token_file=configuration.get("preparation.checkpoint_token_file").value)
+    return 0

@@ -13,6 +13,7 @@ from dataclasses import asdict, dataclass, field, fields, replace
 import math
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
+from typing import Any
 
 from ignition.components.capacity import request_capacity
 from ignition.parameters import (
@@ -239,6 +240,10 @@ class Recipe:
 
     `prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress)` loads,
     tunes, and captures the plan's serving catalog and returns the prepared model.
+    `rebuild(importer, plan, *, compile_forwards, kernel_cache, progress)`, when
+    provided, validates and loads prepared weights from an authenticated
+    `PreparedWeightImporter` without the original checkpoint, captures the plan's
+    serving catalog, and returns the prepared model.
     `usage(prepared)` reports each rank's device memory in rank order.
     `served_model_name` is the canonical model name advertised by the API,
     independent of checkpoint selection aliases and storage formats.
@@ -297,12 +302,24 @@ class Recipe:
     # Whether standalone benchmark preparation prepares text-only graphs without a vision encoder.
     benchmark_language_model_only: bool = False
     inspect_replacement: Callable[[Path, Checkpoint], Checkpoint | None] | None = None
+    # Optional prepared-weight rebuild entrypoint invoked by `ignition rebuild`:
+    # `rebuild(importer, plan, *, compile_forwards, kernel_cache, progress, retain_graphs, core_storage)`.
+    rebuild: Callable | None = None
+    # Optional checkpoint hydration callback invoked by `ignition rebuild` to restore
+    # checkpoint-derived manifest metadata from the authenticated source PreparationManifest
+    # before compatibility validation:
+    # `hydrate_rebuild_checkpoint(checkpoint, preparation_parameters) -> Checkpoint | None`.
+    hydrate_rebuild_checkpoint: Callable[[Checkpoint, Mapping[str, Any]], Checkpoint | None] | None = None
 
     def __post_init__(self):
         if not isinstance(self.parameters, RecipeParameters):
             raise TypeError("recipe parameters must be a RecipeParameters instance")
         if self.inspect_replacement is not None and not callable(self.inspect_replacement):
             raise TypeError("recipe inspect_replacement must be callable")
+        if self.rebuild is not None and not callable(self.rebuild):
+            raise TypeError("recipe rebuild must be callable")
+        if self.hydrate_rebuild_checkpoint is not None and not callable(self.hydrate_rebuild_checkpoint):
+            raise TypeError("recipe hydrate_rebuild_checkpoint must be callable")
         if self.export_repository:
             import re
             if (not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*', self.export_repository)

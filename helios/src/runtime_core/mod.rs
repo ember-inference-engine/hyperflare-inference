@@ -54,8 +54,8 @@ pub use protobuf::wire;
 pub use preparation::{
     PREPARATION_MANIFEST_VERSION, compatible_for_combine, compatible_for_weight_reuse,
     dp_ep_fleet_concurrency_from_preparation, from_legacy_rebuild_manifest,
-    parallelism_compatible_for_combine, parallelism_from_preparation, resolve_preparation,
-    validate_preparation_manifest,
+    parallelism_compatible_for_combine, parallelism_from_preparation, preparation_json,
+    resolve_preparation, validate_preparation_manifest,
 };
 pub fn validate_sampling_defaults(value: &wire::DefaultSamplingParameters) -> crate::Result<()> {
     protobuf::sampling_defaults(value.clone()).map(|_| ())
